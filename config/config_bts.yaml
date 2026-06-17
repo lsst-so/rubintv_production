@@ -49,6 +49,10 @@ lsstCamAosMetadataPath: /project/rubintv/LSSTCamAos/sidecar_metadata/shards
 lsstCamAosMetadataShardPath: /project/rubintv/LSSTCamAos/sidecar_metadata/shards
 lsstCamButlerPath: LSSTCam+sasquatch
 
+# Summit to USDF AOS sync (see summitSync.py). Not run here; for key parity.
+summitSyncStagingPath: /project/rubintv/summit_sync
+summitSyncIsolationPrefix: ""
+
 # Not prefixed with ComCam because were currently just pretending that ComCam is TS8
 scratchPath : rapidAnalysisScratch
 plotPath: /project/rubintv/plots

@@ -87,6 +87,44 @@ type, optional depth, and optional detector number.
 - `FOCUS_SWEEP_ANALYZER` - focus-sweep parabola plots; nothing triggers
   these at present and there is no launcher script
 
+### Standalone services (no Redis coordination)
+
+Some pods run a single long-lived service that does not consume payloads
+from Redis queues or register a `PodFlavor`. They loop on their own cadence
+and are launched by pointing the pod's `RUN_ARG` at their script:
+
+- **Cleanup** (`TempFileCleaner`, `scripts/LSSTCam/runCleanup.py`) - daily
+  housekeeping of stale Butler datasets, NFS dirs, and S3 buckets.
+- **AOS sync exporter** (`SummitSyncExporter`,
+  `scripts/LSSTCam/runSummitSyncExporter.py`) - runs at the summit. For
+  each finished `dayObs` with AOS data in the `LSSTCam/runs/quickLook`
+  chain (the `DATASETS_TO_SYNC` types: Zernikes, donut stamps and tables,
+  the aggregate visit tables, and the blitz outputs), writes one Butler zip
+  (`Butler.retrieve_artifacts_zip`) per dataset type, carrying the
+  datasets' dimension records. It uploads them to
+  `summit_sync/LSSTCam/<dayObs>/` in the summit embargo bucket via the
+  `MultiUploader`'s remote uploader, then uploads a `_COMPLETE` marker
+  listing the zips once they are all confirmed present. Zips already in the
+  bucket are not re-sent, so a day interrupted mid-upload resumes. It also
+  prunes bundles uploaded more than 30 days ago.
+- **AOS sync importer** (`SummitSyncImporter`,
+  `scripts/LSSTCam/runSummitSyncImporter.py`) - runs at USDF. For each day
+  with a `_COMPLETE` marker, downloads the listed zips, using the summit
+  embargo bucket's profile, which the USDF pods must have installed. It
+  ingests them into `/repo/main` (`Butler.ingest_zip`, creating any
+  dimension records the repo lacks and skipping datasets already there),
+  and keeps the destination CHAINED collection pointed at the imported
+  runs, newest first. An optional isolation prefix rewrites every RUN name
+  in each zip's index before ingest.
+
+Each side keeps a local JSON ledger of finished days, so passes are
+idempotent and gap-filling over an intermittent link. See `summitSync.py`.
+These services use no Redis keys and add no pipeline stages; the local
+staging path and the isolation prefix are `LocationConfig` entries
+(`summitSyncStagingPath`, `summitSyncIsolationPrefix`), the destination
+repo is fixed in the importer script, and the S3 layout is set by module
+constants in `summitSync.py`.
+
 ### Queue Naming
 
 Redis queue names follow the pattern:

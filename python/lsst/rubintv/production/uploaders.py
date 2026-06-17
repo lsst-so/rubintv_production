@@ -25,7 +25,9 @@ import tempfile
 import threading
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 
 from boto3.exceptions import S3TransferFailedError, S3UploadFailedError
@@ -728,6 +730,49 @@ class S3Uploader(IUploader):
             # errors
             log.exception(f"Failed uploading file {sourceFilename} as Key: {destinationFilename} \n {e}")
         return destinationFilename
+
+    def listObjects(self, prefix: str) -> dict[str, datetime]:
+        """List the objects under a prefix in the bucket.
+
+        Parameters
+        ----------
+        prefix : `str`
+            The key prefix to list under.
+
+        Returns
+        -------
+        objects : `dict` [`str`, `datetime.datetime`]
+            The key of every object whose name starts with ``prefix``, mapped
+            to its last-modified time.
+        """
+        return {obj.key: obj.last_modified for obj in self._s3Bucket.objects.filter(Prefix=prefix)}
+
+    def downloadFile(self, key: str, destinationFilename: str) -> None:
+        """Download an object from the bucket to a local file.
+
+        Unlike `upload`, failures raise.
+
+        Parameters
+        ----------
+        key : `str`
+            The key of the object to download.
+        destinationFilename : `str`
+            The local path to write the object to.
+        """
+        self._s3Bucket.download_file(key, destinationFilename)
+
+    def deleteFiles(self, keys: Iterable[str]) -> None:
+        """Delete the given object keys from the bucket, in batches.
+
+        Parameters
+        ----------
+        keys : `~collections.abc.Iterable` [`str`]
+            The object keys to delete.
+        """
+        keyList = list(keys)
+        for start in range(0, len(keyList), 1000):  # delete_objects takes at most 1000 keys
+            batch = keyList[start : start + 1000]
+            self._s3Bucket.delete_objects(Delete={"Objects": [{"Key": key} for key in batch]})
 
     def uploadMovie(
         self,
