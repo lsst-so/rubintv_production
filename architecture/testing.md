@@ -166,6 +166,16 @@ To check just the package versions, without running the suite, use
 summary and exits non-zero unless every pinned package matches and every
 version could be determined, so pins can be adjusted until it passes.
 
+The image is always built from the Dockerfile pins as written. A ticket that
+needs an unmerged change in a dependency pins that repo's branch or SHA in its
+`ARG <name>_ref` while under development. Prefer a SHA: the build cache keys
+each checkout layer on the ref string, so new commits pushed to a pinned
+branch can be silently missed by a rebuild. The `Dockerfile pins are tags or
+SHAs` job in `.github/workflows/build_and_push.yaml` fails while any `*_ref`
+is neither a commit SHA nor a tag of the repo the Dockerfile clones it from,
+so a branch pin shows up red on the PR until it is replaced with one.
+The job is separate from the build, so the image is still built and pushed.
+
 ### Test Phases
 
 **Phase 1: Meta Tests** (30 s timeout)
