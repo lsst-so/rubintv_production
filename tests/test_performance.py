@@ -32,22 +32,35 @@ These tests catch:
    edited out of step with ts_wep would silently merge two stages.
 3. The blitz bar's labels overlapping each other, or falling outside the
    axes, when its stages are too short to hold their own labels.
+4. The timing plots of an exposure processed long after it was taken, as
+   every exposure the CI suite replays is, being measured from its shutter
+   close. That squeezes the processing into a sliver at the end of an axis
+   spanning the whole delay, and mixes in the readout and ingest times, which
+   are on the observation's timeline, not the processing's.
 """
 
 import logging
-import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest import mock
+from typing import Any
 
+from astropy.time import Time
+from matplotlib.collections import PathCollection
 from matplotlib.figure import Figure
 from matplotlib.text import Text
 
 import lsst.utils.tests
 from lsst.daf.butler.logging import ButlerLogRecord, ButlerLogRecords
-from lsst.rubintv.production.performance import createLegendBoxes, getBlitzSegments, plotAosTaskTimings
+from lsst.rubintv.production.performance import (
+    MAX_LIVE_PROCESSING_DELAY,
+    TaskResult,
+    createLegendBoxes,
+    getBlitzSegments,
+    getTimeOrigin,
+    plotAosTaskTimings,
+    plotGantt,
+)
 
 INGEST_LABELS = ("OODS ingest", "Butler ingest", "S3 upload")
 
@@ -142,6 +155,60 @@ def getStageTimes(logs: ButlerLogRecords) -> list[tuple[str, float, float]]:
     ]
 
 
+def makeExpRecord(shutterClose: datetime = SHUTTER_CLOSE) -> Any:
+    """Make a stand-in for an exposure record.
+
+    Parameters
+    ----------
+    shutterClose : `datetime.datetime`, optional
+        When the exposure's shutter closed.
+
+    Returns
+    -------
+    expRecord : `types.SimpleNamespace`
+        The fields of an exposure record the timing plots read.
+    """
+    return SimpleNamespace(
+        timespan=SimpleNamespace(end=Time(shutterClose)),
+        day_obs=20251115,
+        seq_num=229,
+        exposure_time=30.0,
+        observation_type="science",
+        physical_filter="i_39",
+        observation_reason="cwfs",
+    )
+
+
+def makeTaskResult(
+    taskName: str, logs: dict[int | None, ButlerLogRecords], failures: dict[int | None, str] | None = None
+) -> TaskResult:
+    """Make a task result from its logs.
+
+    Parameters
+    ----------
+    taskName : `str`
+        The task's label.
+    logs : `dict` [`int` or `None`, `lsst.daf.butler.logging.ButlerLogRecords`]
+        The log of each of its quanta, keyed by detector.
+    failures : `dict` [`int` or `None`, `str`], optional
+        The failure message of each quantum which failed.
+
+    Returns
+    -------
+    taskResult : `lsst.rubintv.production.performance.TaskResult`
+        The task result.
+    """
+    # TaskResult loads its logs from a butler on construction, so this one
+    # is built without running that and given its logs directly.
+    taskResult = TaskResult.__new__(TaskResult)
+    taskResult.taskName = taskName
+    taskResult.logs = logs
+    taskResult.failures = failures or {}
+    taskResult.detectors = list(logs)
+    taskResult.detectorTimings = {}
+    return taskResult
+
+
 def legendLabels(fig: Figure) -> list[str]:
     ax = fig.axes[0]
     legend = ax.get_legend()
@@ -231,32 +298,17 @@ class BlitzBarTestCase(lsst.utils.tests.TestCase):
     outside the axes, and says when it failed.
     """
 
-    def setUp(self) -> None:
-        # In CI mode the plot's time origin comes from the task results,
-        # which these stubs don't provide.
-        patcher = mock.patch.dict(os.environ, {"RAPID_ANALYSIS_CI": "false"})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def makePlot(self, cornerLog: ButlerLogRecords | None, failed: bool = False) -> Figure:
-        expRecord = SimpleNamespace(
-            timespan=SimpleNamespace(
-                end=SimpleNamespace(utc=SimpleNamespace(to_datetime=lambda: SHUTTER_CLOSE))
-            ),
-            day_obs=20251115,
-            seq_num=229,
-        )
         results = {
-            CORNER_TASK: SimpleNamespace(
-                logs={} if cornerLog is None else {None: cornerLog},
-                failures={None: "boom"} if failed else {},
+            CORNER_TASK: makeTaskResult(
+                CORNER_TASK, {} if cornerLog is None else {None: cornerLog}, {None: "boom"} if failed else {}
             )
         }
         return plotAosTaskTimings(
             detectorList=CWFS_IDS,
             taskMap={},
-            results=cast(Any, results),
-            expRecord=cast(Any, expRecord),
+            results=results,
+            expRecord=makeExpRecord(),
             timings={},
             blitzTasks=[CORNER_TASK, "formatBlitzTask"],
         )
@@ -305,6 +357,130 @@ class BlitzBarTestCase(lsst.utils.tests.TestCase):
         # A failed run's bar stops early, and must not read as a fast one.
         fig = self.makePlot(makeLogs(CORNER_LOG, start=10.0), failed=True)
         self.assertIn("63.2s (failed)", [text.get_text() for text in fig.axes[1].texts])
+
+
+# How long after it was taken the CI suite replays an exposure, which is
+# however long ago the fixture data was observed.
+REPLAY_DELAY = timedelta(days=312)
+
+
+def makeRunResults(delay: timedelta) -> dict[str, TaskResult]:
+    """Make the results of a run that started some time after shutter close.
+
+    Parameters
+    ----------
+    delay : `datetime.timedelta`
+        How long after shutter close, less the 10s ISR waits for its raws.
+
+    Returns
+    -------
+    results : `dict` [`str`, `lsst.rubintv.production.performance.TaskResult`]
+        An ISR result on each corner detector and a blitz result, by label.
+    """
+    start = delay.total_seconds() + 10.0
+    isrLogs: dict[int | None, ButlerLogRecords] = {
+        det: makeLogs([(0.0, "start"), (3.0, "end")], start) for det in CWFS_IDS
+    }
+    return {
+        "isr": makeTaskResult("isr", isrLogs),
+        CORNER_TASK: makeTaskResult(CORNER_TASK, {None: makeLogs(CORNER_LOG, start)}),
+    }
+
+
+class TimeOriginTestCase(lsst.utils.tests.TestCase):
+    """A run is plotted from shutter close if its processing started within
+    MAX_LIVE_PROCESSING_DELAY of it, and otherwise from the start of its
+    processing, with the delay. A run with no logs is plotted from shutter
+    close.
+    """
+
+    def test_liveRunIsPlottedFromShutterClose(self) -> None:
+        origin = getTimeOrigin(makeExpRecord(), makeRunResults(timedelta(0)).values())
+        self.assertEqual(origin.time, SHUTTER_CLOSE)
+        self.assertIsNone(origin.processingDelay)
+
+    def test_replayedRunIsPlottedFromItsProcessingStart(self) -> None:
+        # The CI suite's case: the processing is months after the shutter
+        # closed, so its earliest task start is the only usable origin.
+        origin = getTimeOrigin(makeExpRecord(), makeRunResults(REPLAY_DELAY).values())
+        start = SHUTTER_CLOSE + REPLAY_DELAY + timedelta(seconds=10)
+        self.assertAlmostEqual((origin.time - start).total_seconds(), 0, places=3)
+        assert origin.processingDelay is not None
+        self.assertAlmostEqual(
+            (origin.processingDelay - (start - SHUTTER_CLOSE)).total_seconds(), 0, places=3
+        )
+
+    def test_liveUpToTheMaximumDelay(self) -> None:
+        # Pins which side of the threshold is live, not its value: a run
+        # just inside it is still plotted against its readout and ingest.
+        justInside = MAX_LIVE_PROCESSING_DELAY - timedelta(seconds=11)
+        justOutside = MAX_LIVE_PROCESSING_DELAY - timedelta(seconds=9)
+        self.assertIsNone(getTimeOrigin(makeExpRecord(), makeRunResults(justInside).values()).processingDelay)
+        self.assertIsNotNone(
+            getTimeOrigin(makeExpRecord(), makeRunResults(justOutside).values()).processingDelay
+        )
+
+    def test_runWithNoLogsIsPlottedFromShutterClose(self) -> None:
+        origin = getTimeOrigin(makeExpRecord(), [makeTaskResult("isr", {})])
+        self.assertEqual(origin, getTimeOrigin(makeExpRecord(), []))
+        self.assertEqual(origin.time, SHUTTER_CLOSE)
+
+
+class ReplayedPlotsTestCase(lsst.utils.tests.TestCase):
+    """A replayed run's plots span only its processing and state how late it
+    was, leaving out the readout and ingest events and markers. A live run's
+    AOS plot keeps them.
+    """
+
+    def makeAosPlot(self, delay: timedelta, butlerIngestTime: float) -> Figure:
+        return plotAosTaskTimings(
+            detectorList=CWFS_IDS,
+            taskMap={"isr": "red"},
+            results=makeRunResults(delay),
+            expRecord=makeExpRecord(),
+            timings={"Readout (effective)": 3.3, "WFS ingest finished": 7.1},
+            oodsIngestTimes={det: 7.0 for det in CWFS_IDS},
+            butlerIngestTimes={det: butlerIngestTime for det in CWFS_IDS},
+            s3UploadTimes={det: butlerIngestTime - 0.5 for det in CWFS_IDS},
+            blitzTasks=[CORNER_TASK],
+        )
+
+    def test_replayedAosPlotShowsOnlyItsProcessing(self) -> None:
+        # The ingest times are as the CI sees them: the OODS one from the EFD
+        # at the summit, and the Butler and S3 ones from the raws' ingest at
+        # USDF days later. Either would stretch the axis far past the
+        # processing, which is the bug this catches.
+        fig = self.makeAosPlot(REPLAY_DELAY, butlerIngestTime=291000.0)
+        axTop, axBottom = fig.axes
+        xMin, xMax = axBottom.get_xlim()
+        self.assertLess(xMax - xMin, 120)
+        self.assertEqual(axBottom.get_xlabel(), "Time since processing started (s)")
+        self.assertFalse([c for c in axBottom.collections if isinstance(c, PathCollection)])
+        events = [text.get_text() for text in axTop.texts]
+        self.assertFalse([event for event in events if event.startswith(("Readout", "WFS"))], events)
+        self.assertTrue([event for event in events if event.startswith("ISR Start")], events)
+        self.assertIn("processed 312.0 days after shutter close", " ".join(t.get_text() for t in fig.texts))
+
+    def test_liveAosPlotKeepsReadoutAndIngest(self) -> None:
+        fig = self.makeAosPlot(timedelta(0), butlerIngestTime=8.0)
+        axTop, axBottom = fig.axes
+        self.assertEqual(axBottom.get_xlabel(), "Time since end integration (s)")
+        self.assertTrue([c for c in axBottom.collections if isinstance(c, PathCollection)])
+        self.assertIn("OODS ingest", legendLabels(fig))
+        events = [text.get_text() for text in axTop.texts]
+        self.assertTrue([event for event in events if event.startswith("Readout")], events)
+
+    def test_replayedGanttSpansOnlyItsProcessing(self) -> None:
+        # Its 30s grid and seconds axis count from the origin too: from a
+        # shutter close months back, the grid alone would be ~10^6 lines.
+        fig = plotGantt(makeExpRecord(), list(makeRunResults(REPLAY_DELAY).values()))
+        ax = fig.axes[0]
+        xMin, xMax = ax.get_xlim()
+        self.assertLess((xMax - xMin) * 24 * 3600, 120)
+        legend = ax.get_legend()
+        assert legend is not None
+        self.assertNotIn("Shutter Close", [text.get_text() for text in legend.get_texts()])
+        self.assertIn("Processed 312.0 days after shutter close", " ".join(t.get_text() for t in ax.texts))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

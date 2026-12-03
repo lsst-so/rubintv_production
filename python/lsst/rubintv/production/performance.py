@@ -92,6 +92,8 @@ OODS_DOT_COLOR = "tab:purple"
 BUTLER_DOT_COLOR = "tab:orange"
 S3_DOT_COLOR = "cyan"
 
+MAX_LIVE_PROCESSING_DELAY = timedelta(minutes=10)
+
 BLITZ_STAGE_COLORS = [
     "#8dd3c7",
     "#bebada",
@@ -339,6 +341,76 @@ def makeTitle(record: DimensionRecord) -> str:
     return title
 
 
+@dataclass(frozen=True)
+class TimeOrigin:
+    """
+    The time a run's task timings are plotted from.
+
+    Parameters
+    ----------
+    time : `datetime.datetime`
+        The origin, timezone-aware.
+    processingDelay : `datetime.timedelta` or `None`
+        How long after shutter close the processing started, if that was too
+        long after for it to have been live, otherwise `None`.
+    """
+
+    time: datetime
+    processingDelay: timedelta | None
+
+
+def getTimeOrigin(expRecord: DimensionRecord, taskResults: Iterable[TaskResult]) -> TimeOrigin:
+    """
+    Get the time to plot a run's task timings from.
+
+    That is shutter close for an exposure processed live. One processed more
+    than ``MAX_LIVE_PROCESSING_DELAY`` after it was taken, whether reprocessed,
+    caught up after an outage, or replayed by the CI suite, has task timings
+    unrelated to its readout and ingest, so they are plotted from the start of
+    its processing instead.
+
+    Parameters
+    ----------
+    expRecord : `DimensionRecord`
+        The exposure or visit record.
+    taskResults : `Iterable` [`TaskResult`]
+        The results of the tasks which processed it.
+
+    Returns
+    -------
+    origin : `TimeOrigin`
+        The time to plot from, and the processing delay if not live.
+    """
+    shutterClose = expRecord.timespan.end.utc.to_datetime(timezone=timezone.utc)
+    starts = [tr.startTimeOverall for tr in taskResults if tr.startTimeOverall is not None]
+    if not starts or min(starts) - shutterClose <= MAX_LIVE_PROCESSING_DELAY:
+        return TimeOrigin(shutterClose, None)
+    return TimeOrigin(min(starts), min(starts) - shutterClose)
+
+
+def formatDelay(delay: timedelta) -> str:
+    """
+    Format a processing delay for a plot.
+
+    Parameters
+    ----------
+    delay : `datetime.timedelta`
+        The delay.
+
+    Returns
+    -------
+    text : `str`
+        The delay in the largest of minutes, hours or days that reads as at
+        least two of them.
+    """
+    hours = delay.total_seconds() / 3600
+    if hours >= 48:
+        return f"{hours / 24:.1f} days"
+    if hours >= 2:
+        return f"{hours:.1f} hours"
+    return f"{hours * 60:.0f} minutes"
+
+
 def plotGantt(
     expRecord: DimensionRecord,
     taskResults: list[TaskResult],
@@ -352,7 +424,9 @@ def plotGantt(
 
     For each task, puts a vertical mark at the absolute start and end time,
     and a horizontal bar in the middle of that region, with a width of the
-    standard deviation of the time taken by that task.
+    standard deviation of the time taken by that task. Seconds are counted
+    from the origin `getTimeOrigin` gives, and shutter close is marked only
+    if that is it.
 
     Parameters
     ----------
@@ -390,11 +464,11 @@ def plotGantt(
         and isinstance(tr.endTimeOverall, datetime)
         and tr.taskName not in ignoreTasks
     ]
-    shutterClose: datetime = expRecord.timespan.end.utc.to_datetime()
-    if runningCI():
-        shutterClose = min(tr.startTimeOverall for tr in valid if tr.startTimeOverall is not None)
-        shutterClose = shutterClose - timedelta(seconds=10)  # to make the plots legible in CI
-    shutterCloseNum = mdates.date2num(shutterClose)
+    origin = getTimeOrigin(expRecord, valid)
+    isLive = origin.processingDelay is None
+    originNum = mdates.date2num(origin.time)
+    if origin.processingDelay is not None:
+        timings = [*timings, f"Processed {formatDelay(origin.processingDelay)} after shutter close"]
 
     for i, tr in enumerate(valid):
         startNum = mdates.date2num(tr.startTimeOverall)
@@ -427,11 +501,8 @@ def plotGantt(
         lbl.set_horizontalalignment("left")
         lbl.set_rotation_mode("anchor")
 
-    # Shutter-close reference line
-    ax.axvline(x=shutterCloseNum, color="r", linestyle="--", alpha=0.7, label="Shutter Close")
-
-    # legend & stats boxes
-    ax.legend(loc="upper right", fontsize="small")  # moved to top-right
+    if isLive:
+        ax.axvline(x=originNum, color="r", linestyle="--", alpha=0.7, label="Shutter Close")
 
     textBoxText = "\n".join(timings)
     if textBoxText:
@@ -445,33 +516,32 @@ def plotGantt(
             bbox=dict(facecolor="w", alpha=0.8),
         )
 
-    # Semi-transparent grid every 30 s after shutterClose
+    # Semi-transparent grid every 30 s after the origin
     if valid:
         lastEndNum = max(mdates.date2num(tr.endTimeOverall) for tr in valid)
         stepDays = 30 / (24 * 60 * 60)  # 30 s in Matplotlib date units
-        t = shutterCloseNum + stepDays
+        t = originNum + stepDays
         while t <= lastEndNum:
             ax.axvline(x=t, color="gray", linestyle=":", alpha=0.4, lw=0.5)
             t += stepDays
 
         def date2sec(x: float) -> float:
-            return (x - shutterCloseNum) * 24 * 60 * 60
+            return (x - originNum) * 24 * 60 * 60
 
         def sec2date(x: float) -> float:
-            return shutterCloseNum + x / (24 * 60 * 60)
+            return originNum + x / (24 * 60 * 60)
 
         secax = ax.secondary_xaxis("bottom", functions=(date2sec, sec2date))  # type: ignore[arg-type]
-        secax.set_xlabel("Time (seconds from shutter close)")
+        secax.set_xlabel(f"Time (seconds from {'shutter close' if isLive else 'processing start'})")
 
     fig.tight_layout()
     # Legend for shutter close and grid lines
-    from matplotlib.lines import Line2D
-
-    legend_elements = [
-        Line2D([0], [0], color="r", linestyle="--", alpha=0.9, label="Shutter Close"),
-        Line2D([0], [0], color="gray", linestyle=":", alpha=0.7, lw=0.5, label="30s intervals"),
-    ]
-    ax.legend(handles=legend_elements, loc="upper right", fontsize="small")
+    legendElements = [Line2D([0], [0], color="gray", linestyle=":", alpha=0.7, lw=0.5, label="30s intervals")]
+    if isLive:
+        legendElements.insert(
+            0, Line2D([0], [0], color="r", linestyle="--", alpha=0.9, label="Shutter Close")
+        )
+    ax.legend(handles=legendElements, loc="upper right", fontsize="small")
 
     # Create a separate title outside the plot area
     title = makeTitle(expRecord)
@@ -508,9 +578,6 @@ def calcTimeSinceShutterClose(
     """
     if startOrEnd not in ["start", "end"]:
         raise ValueError(f"Invalid option {startOrEnd=}")
-
-    if runningCI():  # pretend old data is recent for CI so plots are legible
-        return 10.0
 
     if taskResult.startTimeOverall is None:  # if it has a start it has an end, and vice versa
         log = logging.getLogger("lsst.rubintv.production.performance.calcTimeSinceShutterClose")
@@ -1927,6 +1994,11 @@ def plotAosTaskTimings(
     Any blitz tasks which ran are drawn as a single bar above the detectors,
     as they process all of them together, split into their labelled stages.
 
+    Times are measured from the origin `getTimeOrigin` gives. If that is not
+    shutter close, the exposure's readout and ingest happened on a different
+    timeline to its processing, so its ``timings`` events and the ingest
+    markers are left out.
+
     Parameters
     ----------
     detectorList : `list` or `tuple` of `int`
@@ -1966,11 +2038,12 @@ def plotAosTaskTimings(
         gridspec_kw={"height_ratios": list(heightRatios), "hspace": 0.0},
     )
 
-    t0 = expRecord.timespan.end.utc.to_datetime().astimezone(timezone.utc)
-    if runningCI():  # to make the plots legible in CI
-        # pretend that the shutter closed 10s before the earliest task start
-        t0 = min(tr.startTimeOverall for tr in results.values() if tr.startTimeOverall is not None)
-        t0 = t0 - timedelta(seconds=10)  # to make the plots legible in CI
+    origin = getTimeOrigin(expRecord, results.values())
+    isLive = origin.processingDelay is None
+    t0 = origin.time
+    events = dict(timings) if isLive else {}
+    if not isLive:
+        oodsIngestTimes = butlerIngestTimes = s3UploadTimes = None
 
     detMap = {det: i for i, det in enumerate(detectorList)}
     bottoms: list[float] = [i - barHalf for i in range(len(detectorList))]
@@ -2026,7 +2099,7 @@ def plotAosTaskTimings(
         )
 
     if taskMins.get("isr", None) is not None:
-        timings["ISR Start"] = taskMins["isr"]
+        events["ISR Start"] = taskMins["isr"]
 
     # legends anchored to bottom-right of the TOP axis
     createLegendBoxes(
@@ -2067,7 +2140,8 @@ def plotAosTaskTimings(
                 zorder=10_000,
             )
 
-    axBottom.set_xlim(0, None)
+    if isLive:
+        axBottom.set_xlim(0, None)
     yTicks: list[float] = list(detMap.values())
     yTickLabels = [str(det) for det in detMap]
     if blitzSegments:
@@ -2075,19 +2149,21 @@ def plotAosTaskTimings(
         yTickLabels.append("blitz")
     axBottom.set_yticks(yTicks)
     axBottom.set_yticklabels(yTickLabels)
-    axBottom.set_xlabel("Time since end integration (s)")
+    axBottom.set_xlabel(f"Time since {'end integration' if isLive else 'processing started'} (s)")
     axBottom.set_ylabel("Detector number #")
 
     # move title to very bottom, centered under the x-axis of the bottom plot
     dayObsStr = dayObsIntToString(expRecord.day_obs)
     bottomTitle = f"AOS pipeline timings for {dayObsStr} - seq {expRecord.seq_num}"
+    if origin.processingDelay is not None:
+        bottomTitle += f", processed {formatDelay(origin.processingDelay)} after shutter close"
 
     # Clear any axes titles and draw a figure-level bottom title
     axBottom.set_title("")
     axTop.set_title("")
     fig.text(0.5, 0.02, bottomTitle, ha="center", va="bottom")
 
-    addEventStaircase(axTop, axBottom, timings)
+    addEventStaircase(axTop, axBottom, events)
 
     # Layout: no extra bottom legend space needed; keep room for bottom title
     fig.tight_layout(rect=(0, 0.05, 1, 0.95))
