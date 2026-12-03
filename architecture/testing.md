@@ -41,6 +41,7 @@ source ~/stack.sh && . ~/setup_packages.sh && pytest tests/ -q -n logical
 |------|---------------|----------------|
 | `test_utils.py` | Environment/instrument/filter/AOS helpers across `predicates`, `parsers`, `formatters`, and middleware `utils` | No |
 | `test_timing.py` | `BoxCarTimer` (lap timing, statistics, pause/resume) — uses a fake clock for determinism | No |
+| `test_performance.py` | AOS timing and Gantt plots: legend markers, the blitz stage bar, and plotting replayed runs (CI, reprocessing) from their processing start | No |
 | `test_processingControl.py` | `CameraControlConfig` (focal plane detector patterns) and surrounding head-node helpers | No |
 | `test_podDefinition.py` | `PodDetails` construction, queue name round-trips | No |
 | `test_payloads.py` | `Payload` construction, equality, JSON round-trip | Partially |
