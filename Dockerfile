@@ -1,5 +1,5 @@
 
-ARG STACK_TAG="w_2026_47"
+ARG STACK_TAG="w_2026_49"
 # For USDF, UID=17951
 # For summit, UID=GID=73006?
 
@@ -9,10 +9,10 @@ FROM ghcr.io/lsst/scipipe:al9-${STACK_TAG}
 ENV UID=73006
 ENV GID=73006
 
-ARG drp_pipe_ref="w.2026.47"
-ARG analysis_tools_ref="w.2026.47"
-ARG summit_utils_ref="w.2026.47"
-ARG summit_extras_ref="w.2026.47"
+ARG drp_pipe_ref="w.2026.49"
+ARG analysis_tools_ref="w.2026.49"
+ARG summit_utils_ref="w.2026.49"
+ARG summit_extras_ref="w.2026.49"
 ARG ts_wep_ref="v18.1.0"
 ARG donut_viz_ref="v5.0.0"
 ARG tarts_ref="v4.3"
