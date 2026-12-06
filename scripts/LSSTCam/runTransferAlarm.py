@@ -45,7 +45,7 @@ def seqnum_from_dataId(dataId):
 
 async def find_missing_visits(butler, client, dataset_type="post_isr_image", observation_types=None):
 
-    efd_res = await client.influx_client.query(
+    efd_res = await client.influxql_query(
         """SELECT imageController, imageDate, imageNumber, timestampEndOfReadout """
         """FROM "lsst.sal.MTCamera.logevent_endReadout" """
         """WHERE time > (now() - 15m)  AND imageController = 'O' """
@@ -55,6 +55,8 @@ async def find_missing_visits(butler, client, dataset_type="post_isr_image", obs
         return 0, [], []
 
     day_obs = efd_res['imageDate'].iloc[0]
+    efd_res = efd_res[efd_res['imageDate'] == day_obs]
+
     first_seqnum = np.min(efd_res['imageNumber'])
     butler_datasets = butler.query_datasets(dataset_type,
                                             where=f"day_obs = {day_obs} AND seq_num >= {first_seqnum} "
@@ -132,7 +134,7 @@ if __name__ == '__main__':
     )
 
     # TODO: load these from an env var.
-    dataset_configs = [("raw", 120), ("post_isr_image", 240)]
+    dataset_configs = [("raw", 120), ]
 
     for dataset, threshold_seconds in dataset_configs:
         log.info(f"Dataset {dataset} configured with timeout {threshold_seconds} seconds")
