@@ -114,6 +114,7 @@ PSF_GRADIENT_BAD = 0.85
 
 INTRA_IDS = (192, 196, 200, 204)
 EXTRA_IDS = (191, 195, 199, 203)
+N_LSSTCAM_FILTERS = 6
 
 # The storage class of analysis_tools metric bundles, which the butler's
 # Sasquatch datastore forwards to Chronograf on put.
@@ -149,7 +150,70 @@ class MetricTolerantCachingLimitedButler(CachingLimitedButler):
             return ref
 
 
-def makeCachingLimitedButler(butler: Butler, pipelineGraphs: list[PipelineGraph]) -> CachingLimitedButler:
+def getPerDetectorCacheSizes(
+    pipelineGraphs: Iterable[PipelineGraph], nDetectors: int, nFilters: int
+) -> dict[str, int]:
+    """Get the cache sizes that hold a per-detector input, e.g. a calib, for
+    every detector, and for every filter too if it varies by filter.
+
+    These inputs are the same for every exposure, so holding them all means
+    each is only read once.
+
+    Parameters
+    ----------
+    pipelineGraphs : `~collections.abc.Iterable` \
+            [`lsst.pipe.base.PipelineGraph`]
+        The resolved pipeline graphs whose inputs to size.
+    nDetectors : `int`
+        The number of detectors the pipelines process.
+    nFilters : `int`
+        The number of filters to hold the per-filter inputs for.
+
+    Returns
+    -------
+    cacheSizes : `dict` [`str`, `int`]
+        The number of datasets to cache, keyed by dataset type name.
+
+    Raises
+    ------
+    ValueError
+        Raised if a pipeline graph is not resolved.
+    """
+    perDetectorDimensions = {"instrument", "detector", "physical_filter", "band"}
+    cacheSizes = {}
+    for pipelineGraph in pipelineGraphs:
+        for name, node in pipelineGraph.iter_overall_inputs():
+            if node is None:
+                raise ValueError(f"Cannot size the cache for {name} as its pipeline graph is not resolved")
+            dimensions = set(node.dimensions.names)
+            if "detector" not in dimensions or not dimensions <= perDetectorDimensions:
+                continue
+            perFilter = not dimensions.isdisjoint({"physical_filter", "band"})
+            cacheSizes[name] = nDetectors * (nFilters if perFilter else 1)
+    return cacheSizes
+
+
+def makeCachingLimitedButler(
+    butler: Butler, pipelineGraphs: list[PipelineGraph], cacheSizes: Mapping[str, int] | None = None
+) -> CachingLimitedButler:
+    """Make the caching butler that the pipelines are run with.
+
+    Parameters
+    ----------
+    butler : `lsst.daf.butler.Butler`
+        The butler to wrap.
+    pipelineGraphs : `list` [`lsst.pipe.base.PipelineGraph`]
+        The pipeline graphs whose inputs and intermediates to cache.
+    cacheSizes : `~collections.abc.Mapping` [`str`, `int`], optional
+        The number of datasets to cache for each dataset type that caches
+        more than one.
+
+    Returns
+    -------
+    cachingButler : \
+            `lsst.pipe.base.caching_limited_butler.CachingLimitedButler`
+        The caching butler.
+    """
     cachedOnGet = set()
     cachedOnPut = set()
     for pipelineGraph in pipelineGraphs:
@@ -162,8 +226,12 @@ def makeCachingLimitedButler(butler: Butler, pipelineGraphs: list[PipelineGraph]
 
     noCopyOnCache = NO_COPY_ON_CACHE
     log = logging.getLogger("lsst.rubintv.production.pipelineRunning.makeCachingLimitedButler")
-    log.info(f"Creating CachingLimitedButler with {cachedOnPut=}, {cachedOnGet=}, {noCopyOnCache=}")
-    return MetricTolerantCachingLimitedButler(butler, cachedOnPut, cachedOnGet, noCopyOnCache)
+    log.info(
+        f"Creating CachingLimitedButler with {cachedOnPut=}, {cachedOnGet=}, {noCopyOnCache=}, {cacheSizes=}"
+    )
+    return MetricTolerantCachingLimitedButler(
+        butler, cachedOnPut, cachedOnGet, noCopyOnCache, cache_sizes=cacheSizes
+    )
 
 
 def getSasquatchDatastores(datastore: Datastore) -> list[SasquatchDatastore]:
@@ -316,7 +384,18 @@ class SingleCorePipelineRunner(BaseButlerChannel):
         self.podDetails = podDetails
 
         self.runCollection: str = "uninitialized!"
-        self.cachingButler = makeCachingLimitedButler(butler, self.allGraphs)
+        cacheSizes = None
+        if podDetails.podFlavor == PodFlavor.AOS_BLITZ_WORKER:
+            blitzGraphs = [
+                graph
+                for pipeline in pipelines.values()
+                if pipeline.isBlitz
+                for graph in pipeline.graphs.values()
+            ]
+            cacheSizes = getPerDetectorCacheSizes(
+                blitzGraphs, nDetectors=len(EXTRA_IDS + INTRA_IDS), nFilters=N_LSSTCAM_FILTERS
+            )
+        self.cachingButler = makeCachingLimitedButler(butler, self.allGraphs, cacheSizes)
         self.sasquatchDatastores = getSasquatchDatastores(butler._datastore)
         self.log.info(f"Pipeline running configured to consume from {self.podDetails.queueName}")
 

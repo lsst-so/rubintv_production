@@ -32,6 +32,12 @@ The blitz MTAOS announcement tests catch blitz announcing a Zernike count
 of zero when it is configured not to write ``zernikes``. The count shares
 its Redis field with the regular AOS pipeline's for the same visit, so with
 the two pipelines running side by side it would clobber a real count.
+
+The cache sizing tests catch the blitz worker's calibs being sized wrongly.
+Its one quantum reads every corner sensor's calibs, so a calib held only once
+is evicted by the next detector's and re-read for every exposure, while
+sizing a per-exposure input such as ``raw`` would hold raws that are never
+read again.
 """
 
 import logging
@@ -52,7 +58,13 @@ from lsst.daf.butler import Butler, DataCoordinate, DatasetRef, DatasetType, Dim
 from lsst.daf.butler.datastore import Datastore
 from lsst.daf.butler.datastores.chainedDatastore import ChainedDatastore
 from lsst.obs.lsst import LsstCam
+from lsst.pipe.base import PipelineGraph
 from lsst.pipe.base.pipeline_graph import TaskNode
+from lsst.pipe.base.tests.mocks import (
+    DynamicConnectionConfig,
+    DynamicTestPipelineTask,
+    DynamicTestPipelineTaskConfig,
+)
 from lsst.rubintv.production import redisUtils as redisUtilsModule
 from lsst.rubintv.production.locationConfig import LocationConfig
 from lsst.rubintv.production.payloads import Payload
@@ -61,6 +73,7 @@ from lsst.rubintv.production.pipelineRunning import (
     MetricTolerantCachingLimitedButler,
     SingleCorePipelineRunner,
     addSasquatchFields,
+    getPerDetectorCacheSizes,
     getSasquatchDatastores,
     getSasquatchFields,
     shouldSkipQuantum,
@@ -110,6 +123,60 @@ class MetricTolerantCachingLimitedButlerTestCase(lsst.utils.tests.TestCase):
         self.wrapped.put.side_effect = None
         self.wrapped.put.return_value = self.metricRef
         self.assertEqual(self.butler.put(object(), self.metricRef), self.metricRef)
+
+
+class GetPerDetectorCacheSizesTestCase(lsst.utils.tests.TestCase):
+    """Tests for `getPerDetectorCacheSizes`.
+
+    Inputs whose dimensions are only the detector, plus the filter for those
+    that vary by filter, are held for every detector (and filter); every other
+    input is left at the default of one. The graphs are built and resolved for
+    real, as the rule depends on the dimensions each input implies, e.g. a
+    raw's ``exposure`` implying its ``physical_filter``.
+    """
+
+    @staticmethod
+    def _makeBlitzLikeGraph() -> PipelineGraph:
+        config = DynamicTestPipelineTaskConfig()
+        config.dimensions = ["visit"]
+        config.inputs["raws"] = DynamicConnectionConfig(
+            dataset_type_name="raw", dimensions=["exposure", "detector"], multiple=True
+        )
+        for name in ("ptc", "linearizer", "crosstalk"):
+            config.prerequisite_inputs[name] = DynamicConnectionConfig(
+                dataset_type_name=name, dimensions=["detector"], is_calibration=True, multiple=True
+            )
+        for name in ("flat", "intrinsicZernikes"):
+            config.prerequisite_inputs[name] = DynamicConnectionConfig(
+                dataset_type_name=name, dimensions=["detector", "physical_filter"], multiple=True
+            )
+        config.prerequisite_inputs["refCat"] = DynamicConnectionConfig(
+            dataset_type_name="the_monster", dimensions=["htm7"], multiple=True
+        )
+        config.outputs["results"] = DynamicConnectionConfig(
+            dataset_type_name="donutBlitzCornerResults", dimensions=["visit"]
+        )
+        graph = PipelineGraph()
+        graph.add_task("donutBlitzCornerTask", DynamicTestPipelineTask, config)
+        return graph
+
+    def test_perDetectorInputsAreHeldForEveryDetectorAndFilter(self) -> None:
+        # Exact equality pins the exclusions as well: raw varies per exposure
+        # and the refcat per sky region, so neither is ever read twice and
+        # caching more of them would only cost memory.
+        graph = self._makeBlitzLikeGraph()
+        graph.resolve(dimensions=DimensionUniverse())
+        self.assertEqual(
+            getPerDetectorCacheSizes([graph], nDetectors=8, nFilters=6),
+            {"ptc": 8, "linearizer": 8, "crosstalk": 8, "flat": 48, "intrinsicZernikes": 48},
+        )
+
+    def test_unresolvedGraphRaises(self) -> None:
+        # An unresolved graph has no dimensions to size by. Skipping its
+        # inputs would quietly leave the calibs uncached, which only shows up
+        # as every exposure being slower.
+        with self.assertRaises(ValueError):
+            getPerDetectorCacheSizes([self._makeBlitzLikeGraph()], nDetectors=8, nFilters=6)
 
 
 class ShouldSkipQuantumTestCase(lsst.utils.tests.TestCase):
