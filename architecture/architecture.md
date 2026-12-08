@@ -173,7 +173,13 @@ Each detector is processed independently on its own worker pod.
   waiting for their raws to land. The visit constraint matters: an
   exposure in a multi-exposure sequence also belongs to the sequence's
   `by-seq-start-end` visit, named after its first exposure, which would
-  otherwise get a second quantum writing results under the wrong visit
+  otherwise get a second quantum writing results under the wrong visit.
+  Because one quantum reads every corner sensor's calibs, the worker's
+  caching butler holds each per-detector input of the blitz pipelines for
+  all 8 corner sensors, and the per-filter ones (flats and intrinsic
+  Zernikes) for all 6 filters (`getPerDetectorCacheSizes()`), so that
+  each calib is read only once. The pod's memory allowance has to cover
+  this
 - LATISS: a single hard-coded pipeline (`AOS_LATISS`, the ts_wep
   `LatissMonolithTask`) processes a whole CWFS intra/extra pair - both
   raws - in one quantum on the dedicated LATISS AOS worker, so the
