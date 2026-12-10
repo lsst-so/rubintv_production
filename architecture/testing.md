@@ -42,7 +42,7 @@ source ~/stack.sh && . ~/setup_packages.sh && pytest tests/ -q -n logical
 | `test_utils.py` | Environment/instrument/filter/AOS helpers across `predicates`, `parsers`, `formatters`, and middleware `utils` | No |
 | `test_timing.py` | `BoxCarTimer` (lap timing, statistics, pause/resume) — uses a fake clock for determinism | No |
 | `test_performance.py` | AOS timing and Gantt plots: legend markers, the blitz stage bar, and plotting replayed runs (CI, reprocessing) from their processing start | No |
-| `test_processingControl.py` | `CameraControlConfig` (focal plane detector patterns) and surrounding head-node helpers | No |
+| `test_processingControl.py` | `CameraControlConfig` (focal plane detector patterns) and head-node logic: the pipeline lists and calibration pipelines, AOS selection restore, blitz dispatch, step1b worker choice | No |
 | `test_podDefinition.py` | `PodDetails` construction, queue name round-trips | No |
 | `test_payloads.py` | `Payload` construction, equality, JSON round-trip | Partially |
 | `test_metadataService.py` | `TimedMetadataServer` shard merging, NaN sanitization | No |
@@ -60,7 +60,7 @@ source ~/stack.sh && . ~/setup_packages.sh && pytest tests/ -q -n logical
 | `test_timedServices.py` | `deep_update` recursive dict merge | No |
 | `test_exposureProcessingInfo.py` | `ExposureProcessingInfo.fromRedisHash` parsing and predicates | No |
 | `test_redisUtils.py` | `RedisHelper` lifecycle / queueing / tracking, against `fakeredis` | No |
-| `test_pipelineRunning.py` | `SingleCorePipelineRunner` step1a completion reporting (per-detector vs visit-level), against `fakeredis` | No |
+| `test_pipelineRunning.py` | Worker helpers: step1a completion reporting (per-detector vs visit-level, against `fakeredis`), blitz calib cache sizes and MTAOS counts, cp_verify skipping, Sasquatch fields | No |
 
 ### Test Data
 
@@ -228,6 +228,26 @@ The dataset check exists because a step1b whose inputs never landed
 builds an empty quantum graph and "finishes" with nothing written, which
 no other check can see.
 
+`_check_lsstcam_blitz()` checks the two images that go through blitz, 226's
+shadow and 229, looking only in the current run's collection:
+- two visit-level `step1a`/`AOS` finished, and blitz wrote results for no
+  other visit
+- `donutBlitzCornerResults` holds a successful fit with finite Zernikes on
+  every corner. A corner without one names its sensors' errors, such as a
+  cutout worker killed at its unit timeout, and a cutout slower than
+  ts_wep's default `unitTimeout` warns
+- the three blitz plots are there, read back as PNG artifacts through
+  `butler.getURI`, as the `Plot` storage class can't be read with
+  `butler.get`
+- 229 has `aggregateAOSVisitTable{Raw,Avg}`
+- `BLITZ_WRITES_ZERNIKES` in `test_rapid_analysis.py` follows the blitz
+  pipeline's `doZernikesOutput`: on, 229 must have its four extra-focal
+  `zernikes` and an MTAOS Zernike count of 4; off, it must have neither
+
+Each blitz visit's per-sensor cutout timings, from the results table's meta,
+print beneath the test results. That a shadow writes nothing the selected
+pipeline writes is checked on its graph, in `test_pipelines.py`.
+
 **Phase 3: Round 2** (200 s timeout)
 Post-processing and visualization:
 - Plotting scripts (PSF, FWHM, Zernike, radial)
@@ -249,23 +269,7 @@ Post-processing and visualization:
 4. Switches the AOS pipeline to blitz the way RubinTV does, then pushes the
    blitz image (`LSSTCAM_BLITZ`): once the head node has popped every other
    image, sets `RUBINTV_CONTROL_AOS_PIPELINE` to `BLITZ_BIN_2`, waits for
-   the head node's readback to show `AOS_BLITZ_BIN_2`, then pushes it. The
-   final checks, all against the current run only, assert two visit-level
-   `step1a`/`AOS` finished (226's shadow and 229); that both visits'
-   `donutBlitzCornerResults` hold a successful fit with finite Zernikes on
-   every corner (a corner without one names its sensors' errors, such as a
-   cutout worker killed at its unit timeout, and a cutout slower than
-   ts_wep's default `unitTimeout` warns; each visit's per-sensor cutout
-   timings, from the table's meta, print beneath the test results); that
-   both have the three blitz plots, read back as PNG
-   artifacts through `butler.getURI` (the `Plot` storage class can't be
-   read with `butler.get`); that 229 has `aggregateAOSVisitTable{Raw,Avg}`;
-   and that blitz wrote results for no other visit. `BLITZ_WRITES_ZERNIKES`
-   in `test_rapid_analysis.py` follows the blitz pipeline's
-   `doZernikesOutput`: on, it also expects 229's four extra-focal
-   `zernikes` and an MTAOS Zernike count of 4; off, it expects neither.
-   The shadow's writing nothing the selected pipeline writes is checked
-   on its graph, in `test_pipelines.py`
+   the head node's readback to show `AOS_BLITZ_BIN_2`, then pushes it
 5. Also tests LATISS:
    - its on-sky fixture exposure (2024081300632, exercises SFM)
    - its CWFS intra/extra pair (2026062500012+13, pushed intra first; the
@@ -306,6 +310,8 @@ Features:
 - Passes each pipeline's `PipelineComponents.overrides` to `pipetask` as
   `-c` options, so the collections are made with the same configs the pods
   build (e.g. the blitz binning)
+- Turns off every `doRubinTVUpload` in the pipelines, so that running it
+  neither uploads plots nor writes them where the CI looks for its own
 - The calibration pipelines are run with both their step1a labels (cp_verify
   ISR plus the per-detector verify task) so that the collections hold the
   inputs the calib step1b tests (`testCalibPipelinesStep1b`) build their
@@ -324,7 +330,8 @@ Features:
 
 - The CI suite uses real Butler and real (local) Redis, but mocked S3 uploaders
 - Pipeline tests (`test_pipelines.py`) are the most comprehensive unit tests
-  but require a Butler connection (1600+ lines, 14 pipeline variants)
+  but require a Butler connection; they cover every pipeline the head nodes
+  build
 - `CameraControlConfig` tests validate all named focal plane patterns and
   detector count arithmetic (no external dependencies needed)
 - The CI suite validates the full head-node-to-worker flow including Redis
