@@ -42,8 +42,7 @@ the EUPS setup the stack relies on.
 
 - `~/stack.sh` sets up the base LSST Science Pipelines environment (compilers,
   Python, EUPS).
-- `~/setup_packages.sh` runs `setup -k -r <pkg>` for the locally checked-out
-  development packages (including this one), overlaying them on top of the
-  released stack.
+- `~/setup_packages.sh` runs `setup` on the locally checked-out development
+  packages (including this one), overlaying them on top of the released stack.
 
 Both are required; sourcing only one leaves imports broken.
