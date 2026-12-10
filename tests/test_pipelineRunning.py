@@ -19,32 +19,67 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Test cases for the parts of pipelineRunning that need no Butler."""
+"""Tests for the parts of pipelineRunning that need no Butler.
 
+The step1a completion report tests catch it going to the wrong place:
+per-detector payloads must land in the exposure's tracking hash for the
+head node's gather, while the detector-less payloads of the blitz pipelines
+must be counted as a visit-level step1a. Before blitz, every step1a payload
+was assumed to carry a detector, so a detector-less one raised KeyError in
+both the success and the failure path.
+
+The blitz MTAOS announcement tests catch blitz announcing a Zernike count
+of zero when it is configured not to write ``zernikes``. The count shares
+its Redis field with the regular AOS pipeline's for the same visit, so with
+the two pipelines running side by side it would clobber a real count.
+
+The cache sizing tests catch the blitz worker's calibs being sized wrongly.
+Its one quantum reads every corner sensor's calibs, so a calib held only once
+is evicted by the next detector's and re-read for every exposure, while
+sizing a per-exposure input such as ``raw`` would hold raws that are never
+read again.
+"""
+
+import logging
 import unittest
 from types import SimpleNamespace
-from typing import cast
-from unittest.mock import MagicMock
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
+import fakeredis
 from astropy.units import adu
-from fixtureExposures import LSSTCAM_BIAS, LSSTCAM_IN_FOCUS
+from fixtureExposures import LSSTCAM_BIAS, LSSTCAM_BLITZ, LSSTCAM_IN_FOCUS
+from utils import getSampleExpRecord
 
 import lsst.utils.tests
 from lsst.analysis.tools.interfaces import MetricMeasurementBundle
 from lsst.analysis.tools.interfaces.datastore import SasquatchDatastore, SasquatchDispatcher
-from lsst.daf.butler import DataCoordinate, DatasetRef, DatasetType, DimensionUniverse, LimitedButler
+from lsst.daf.butler import Butler, DataCoordinate, DatasetRef, DatasetType, DimensionUniverse, LimitedButler
 from lsst.daf.butler.datastore import Datastore
 from lsst.daf.butler.datastores.chainedDatastore import ChainedDatastore
 from lsst.obs.lsst import LsstCam
+from lsst.pipe.base import PipelineGraph
 from lsst.pipe.base.pipeline_graph import TaskNode
+from lsst.pipe.base.tests.mocks import (
+    DynamicConnectionConfig,
+    DynamicTestPipelineTask,
+    DynamicTestPipelineTaskConfig,
+)
+from lsst.rubintv.production import redisUtils as redisUtilsModule
+from lsst.rubintv.production.locationConfig import LocationConfig
+from lsst.rubintv.production.payloads import Payload
 from lsst.rubintv.production.pipelineRunning import (
     METRIC_BUNDLE_STORAGE_CLASS,
     MetricTolerantCachingLimitedButler,
+    SingleCorePipelineRunner,
     addSasquatchFields,
+    getPerDetectorCacheSizes,
     getSasquatchDatastores,
     getSasquatchFields,
     shouldSkipQuantum,
 )
+from lsst.rubintv.production.redisKeys import getVisitFailedCounterKey
+from lsst.rubintv.production.redisUtils import RedisHelper
 from lsst.verify import Measurement
 
 
@@ -88,6 +123,60 @@ class MetricTolerantCachingLimitedButlerTestCase(lsst.utils.tests.TestCase):
         self.wrapped.put.side_effect = None
         self.wrapped.put.return_value = self.metricRef
         self.assertEqual(self.butler.put(object(), self.metricRef), self.metricRef)
+
+
+class GetPerDetectorCacheSizesTestCase(lsst.utils.tests.TestCase):
+    """Tests for `getPerDetectorCacheSizes`.
+
+    Inputs whose dimensions are only the detector, plus the filter for those
+    that vary by filter, are held for every detector (and filter); every other
+    input is left at the default of one. The graphs are built and resolved for
+    real, as the rule depends on the dimensions each input implies, e.g. a
+    raw's ``exposure`` implying its ``physical_filter``.
+    """
+
+    @staticmethod
+    def _makeBlitzLikeGraph() -> PipelineGraph:
+        config = DynamicTestPipelineTaskConfig()
+        config.dimensions = ["visit"]
+        config.inputs["raws"] = DynamicConnectionConfig(
+            dataset_type_name="raw", dimensions=["exposure", "detector"], multiple=True
+        )
+        for name in ("ptc", "linearizer", "crosstalk"):
+            config.prerequisite_inputs[name] = DynamicConnectionConfig(
+                dataset_type_name=name, dimensions=["detector"], is_calibration=True, multiple=True
+            )
+        for name in ("flat", "intrinsicZernikes"):
+            config.prerequisite_inputs[name] = DynamicConnectionConfig(
+                dataset_type_name=name, dimensions=["detector", "physical_filter"], multiple=True
+            )
+        config.prerequisite_inputs["refCat"] = DynamicConnectionConfig(
+            dataset_type_name="the_monster", dimensions=["htm7"], multiple=True
+        )
+        config.outputs["results"] = DynamicConnectionConfig(
+            dataset_type_name="donutBlitzCornerResults", dimensions=["visit"]
+        )
+        graph = PipelineGraph()
+        graph.add_task("donutBlitzCornerTask", DynamicTestPipelineTask, config)
+        return graph
+
+    def test_perDetectorInputsAreHeldForEveryDetectorAndFilter(self) -> None:
+        # Exact equality pins the exclusions as well: raw varies per exposure
+        # and the refcat per sky region, so neither is ever read twice and
+        # caching more of them would only cost memory.
+        graph = self._makeBlitzLikeGraph()
+        graph.resolve(dimensions=DimensionUniverse())
+        self.assertEqual(
+            getPerDetectorCacheSizes([graph], nDetectors=8, nFilters=6),
+            {"ptc": 8, "linearizer": 8, "crosstalk": 8, "flat": 48, "intrinsicZernikes": 48},
+        )
+
+    def test_unresolvedGraphRaises(self) -> None:
+        # An unresolved graph has no dimensions to size by. Skipping its
+        # inputs would quietly leave the calibs uncached, which only shows up
+        # as every exposure being slower.
+        with self.assertRaises(ValueError):
+            getPerDetectorCacheSizes([self._makeBlitzLikeGraph()], nDetectors=8, nFilters=6)
 
 
 class ShouldSkipQuantumTestCase(lsst.utils.tests.TestCase):
@@ -237,6 +326,116 @@ class SasquatchFieldsTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(withFields["exposure"], self.fields["exposure"])
         self.assertEqual(withFields["day_obs"], self.fields["day_obs"])
         self.assertEqual(withFields.keys(), plain.keys())
+
+
+def _makeFakeRedis(*args: object, **kwargs: object) -> fakeredis.FakeStrictRedis:
+    """Drop-in for `redis.Redis(...)` returning a fresh in-process client."""
+    return fakeredis.FakeStrictRedis()
+
+
+class ReportStep1aFinishedTestCase(lsst.utils.tests.TestCase):
+    """`SingleCorePipelineRunner.reportStep1aFinished`, invoked unbound
+    against a duck-typed ``self`` backed by a real `RedisHelper` over
+    fakeredis, as constructing a runner needs a Butler.
+    """
+
+    def setUp(self) -> None:
+        self._patcher = patch.object(redisUtilsModule.redis, "Redis", side_effect=_makeFakeRedis)
+        self._patcher.start()
+        self.helper = RedisHelper(butler=cast(Butler, None), locationConfig=cast(LocationConfig, None))
+        self.record = getSampleExpRecord()
+        self.runner = SimpleNamespace(
+            instrument="LSSTCam",
+            redisHelper=self.helper,
+            log=logging.getLogger("test.reportStep1aFinished"),
+        )
+
+    def tearDown(self) -> None:
+        self._patcher.stop()
+
+    def _report(self, dataId: DataCoordinate, failed: bool = False) -> None:
+        payload = Payload(dataId=dataId, pipelineGraphBytes=b"", run="test-run", who="AOS")
+        SingleCorePipelineRunner.reportStep1aFinished(
+            cast(SingleCorePipelineRunner, self.runner), payload, failed=failed
+        )
+
+    def test_perDetectorPayloadReportsDetector(self) -> None:
+        # the existing behaviour, which the head node's AOS gather counts
+        # against the expected detectors
+        self._report(DataCoordinate.standardize(self.record.dataId, detector=191))
+
+        info = self.helper.getExposureProcessingInfo("LSSTCam", self.record.id)
+        assert info is not None
+        self.assertEqual(info.getFinishedDetectors("AOS"), {191})
+        self.assertEqual(info.getFailedDetectors("AOS"), set())
+        self.assertEqual(self.helper.getNumVisitLevelFinished("LSSTCam", "step1a", "AOS"), 0)
+
+    def test_exposureLevelPayloadReportsVisitLevel(self) -> None:
+        # a blitz payload has no detector, so it must neither raise nor write
+        # a per-detector field, which the head node would never be expecting
+        self._report(self.record.dataId)
+
+        self.assertEqual(self.helper.getNumVisitLevelFinished("LSSTCam", "step1a", "AOS"), 1)
+        self.assertIsNone(self.helper.getExposureProcessingInfo("LSSTCam", self.record.id))
+        self.assertIsNone(self.helper.redis.get(getVisitFailedCounterKey("LSSTCam", "step1a", "AOS")))
+
+    def test_failedExposureLevelPayloadCountsFailure(self) -> None:
+        # the failure path is the one that used to KeyError, masking the
+        # original exception; a failure must count as both finished and
+        # failed, matching the per-detector and step1b conventions
+        self._report(self.record.dataId, failed=True)
+
+        self.assertEqual(self.helper.getNumVisitLevelFinished("LSSTCam", "step1a", "AOS"), 1)
+        failedCount = self.helper.redis.get(getVisitFailedCounterKey("LSSTCam", "step1a", "AOS"))
+        self.assertEqual(int(failedCount or 0), 1)
+
+
+class PostProcessDonutBlitzCornerTestCase(lsst.utils.tests.TestCase):
+    """`SingleCorePipelineRunner.postProcessDonutBlitzCorner` announces the
+    number of ``zernikes`` tables actually written, and announces nothing at
+    all when the quantum has no ``zernikes`` outputs. Invoked unbound against
+    a duck-typed ``self``, as in `ReportStep1aFinishedTestCase`.
+    """
+
+    def setUp(self) -> None:
+        self._patcher = patch.object(redisUtilsModule.redis, "Redis", side_effect=_makeFakeRedis)
+        self._patcher.start()
+        self.helper = RedisHelper(butler=cast(Butler, None), locationConfig=cast(LocationConfig, None))
+        self.visitId = LSSTCAM_BLITZ.id
+        self.cachingButler = MagicMock()
+        self.runner = SimpleNamespace(
+            instrument="LSSTCam",
+            redisHelper=self.helper,
+            cachingButler=self.cachingButler,
+            log=logging.getLogger("test.postProcessDonutBlitzCorner"),
+        )
+
+    def tearDown(self) -> None:
+        self._patcher.stop()
+
+    def _postProcess(self, outputs: dict[str, list[str]]) -> None:
+        quantum = SimpleNamespace(outputs=outputs, dataId={"visit": self.visitId})
+        SingleCorePipelineRunner.postProcessDonutBlitzCorner(
+            cast(SingleCorePipelineRunner, self.runner), cast(Any, quantum)
+        )
+
+    def test_announcesTheNumberWritten(self) -> None:
+        # a corner with no fits writes no table, so the count is what landed,
+        # not what the graph predicted
+        refs = ["z191", "z195", "z199", "z203"]
+        self.cachingButler.stored_many.return_value = {ref: ref != "z203" for ref in refs}
+        self._postProcess({"zernikes": refs})
+
+        self.assertEqual(self.helper.getMTAOSZernikeCount("LSSTCam", self.visitId), 3)
+
+    def test_noZernikesOutputAnnouncesNothing(self) -> None:
+        # doZernikesOutput off deletes the connection, so the quantum has no
+        # zernikes outputs; announcing 0 would overwrite the regular AOS
+        # pipeline's count for the same visit when both process it
+        self._postProcess({})
+
+        self.assertIsNone(self.helper.getMTAOSZernikeCount("LSSTCam", self.visitId))
+        self.cachingButler.stored_many.assert_not_called()
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
