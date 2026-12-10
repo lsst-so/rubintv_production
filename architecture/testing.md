@@ -67,6 +67,7 @@ source ~/stack.sh && . ~/setup_packages.sh && pytest tests/ -q -n logical
 | `test_redisUtils.py` | `RedisHelper` lifecycle / queueing / tracking, against `fakeredis` | No |
 | `test_pipelineRunning.py` | Worker helpers: step1a completion reporting (per-detector vs visit-level, against `fakeredis`), blitz calib cache sizes and MTAOS counts, cp_verify skipping, Sasquatch fields | No |
 | `test_allSky.py` | The all-sky stills and movie, end to end. Needs ImageMagick and ffmpeg, and fails without them | No |
+| `test_externalImports.py` | That what donut_viz and ts_wep import from this package keeps its names and arguments | No |
 | `test_fixtureExposures.py` | The shared fixture exposures: ID parsing, and agreement with `makePlotFile` and the calibration pipelines | No |
 | `test_highLevelTools.py` | ConsDB quicklook table checks and the package-version backfill | No |
 | `test_packageVersions.py` | Version scraping and the Dockerfile cross-check, including that the real `Dockerfile` parses | No |
