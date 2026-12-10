@@ -214,6 +214,9 @@ RUBINTV_CONTROL_VISIT_PROCESSING_MODE -> set visit mode (not yet implemented)
 RUBINTV_CONTROL_CHIP_SELECTION      -> set focal plane pattern
 RUBINTV_CONTROL_WITNESS_DETECTOR    -> set reference detector for AOS
 ```
+- The two AOS pipeline controls take a pipeline name without its `AOS_` or
+  `AOS_FAM_` prefix, e.g. `BLITZ_BIN_2` for `AOS_BLITZ_BIN_2`. A name that
+  isn't a known pipeline is logged and ignored
 
 **Readback keys (STRING):**
 ```
@@ -291,6 +294,7 @@ selected pipeline's, which the AOS step1b dispatch reads to pick its graph.
 2. Pick the blitz queue via getSingleWorker. Every replica shares depth 0,
    so this is the one queue, and the first free replica pops the payload:
      LPUSH AOS_BLITZ_WORKER-LSSTCam-000 <payload JSON, no detector>
+   If no replica has registered, the payload is dropped.
 ```
 
 **SFM fanout** (`doDetectorFanout`, enabled imaging detectors):

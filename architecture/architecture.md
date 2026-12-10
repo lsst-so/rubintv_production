@@ -90,7 +90,8 @@ type, optional depth, and optional detector number.
 - `FWHM_PLOTTER` - per-visit FWHM focal-plane plot
 - `ZERNIKE_PREDICTED_FWHM_PLOTTER` - predicted FWHM from Zernikes
 - `RADIAL_PLOTTER` - radial diagnostic plotter
-- `PERFORMANCE_MONITOR` - timing metrics
+- `PERFORMANCE_MONITOR` - per-exposure timing plots and metrics, see
+  [Performance Monitoring](#performance-monitoring)
 - `FOCUS_SWEEP_ANALYZER` - focus-sweep parabola plots; nothing triggers
   these at present and there is no launcher script
 
@@ -114,7 +115,9 @@ Processing happens in two main phases:
 
 ### Step1a (per-detector, parallel)
 
-Each detector is processed independently on its own worker pod.
+Each detector is processed independently on its own worker pod, except by
+the two AOS pipelines that read several raws in one quantum: LSSTCam's blitz
+and LATISS's WEP monolith.
 
 **ISR (Instrument Signature Removal):**
 - Bias/dark/flat correction
@@ -149,37 +152,9 @@ Each detector is processed independently on its own worker pod.
 - LSSTCam: runs only on 8 corner wavefront sensors (detectors 191-204);
   handles paired (intra/extra focal) and FAM (full array mode) observations,
   with a special quantum graph builder handling donut pair merging
-- LSSTCam blitz: the `AOS_BLITZ_BIN_1` and `AOS_BLITZ_BIN_2` pipelines
-  (unbinned and 2x binned Danish fits, the donut_viz blitz pipeline with
-  `wavefrontFit.binning` overridden) run ts_wep's `DonutBlitzCornerTask`:
-  ISR, donut selection, cutouts and Zernike fitting for all the corner
-  sensors in one visit-level quantum, forking across the pod's cores and
-  writing no intermediates. It writes a per-donut `donutBlitzCornerResults`
-  catalog, the `aggregateAOSVisitTable*` tables and its own diagnostic
-  plots, which it also uploads. With `doZernikesOutput` on it also writes
-  the per-corner `zernikes` tables MTAOS reads, keyed on the extra-focal
-  detector. The donut_viz pipeline turns it off so that blitz can run
-  alongside the regular AOS pipelines, which write `zernikes` too.
-  The `AOS_BLITZ_SHADOW_BIN_1`/`_2` pipelines are what runs alongside them:
-  donut_viz's `lsstCamRapidAnalysisPipeline_blitz_shadow_Bin{1,2}x.yaml`,
-  which import the blitz pipeline without `formatBlitzTask` and with
-  `doZernikesOutput` and `plot.doRubinTVUpload` off, so a shadow writes only
-  blitz-named datasets (its catalog and plots, seen only in the butler),
-  uploads nothing and announces nothing to MTAOS. `aosLSSTCamShadowPipeline`
-  in the site config names the shadow to run, or `null` for none.
-  There is no step1b, and no post-ISR images for the corner sensors. The
-  worker builds an `AllDimensionsQuantumGraphBuilder` graph constrained to
-  the exposure's corner detectors and to `visit` = the exposure ID, after
-  waiting for their raws to land. The visit constraint matters: an
-  exposure in a multi-exposure sequence also belongs to the sequence's
-  `by-seq-start-end` visit, named after its first exposure, which would
-  otherwise get a second quantum writing results under the wrong visit.
-  Because one quantum reads every corner sensor's calibs, the worker's
-  caching butler holds each per-detector input of the blitz pipelines for
-  all 8 corner sensors, and the per-filter ones (flats and intrinsic
-  Zernikes) for all 6 filters (`getPerDetectorCacheSizes()`), so that
-  each calib is read only once. The pod's memory allowance has to cover
-  this
+- LSSTCam blitz: the `AOS_BLITZ_*` pipelines process all 8 corner sensors
+  in one visit-level quantum on an `AOS_BLITZ_WORKER`, see
+  [AOS blitz pipelines](#aos-blitz-pipelines) below
 - LATISS: a single hard-coded pipeline (`AOS_LATISS`, the ts_wep
   `LatissMonolithTask`) processes a whole CWFS intra/extra pair - both
   raws - in one quantum on the dedicated LATISS AOS worker, so the
@@ -187,6 +162,55 @@ Each detector is processed independently on its own worker pod.
   workers' queues. Dispatch is self-triggered by the extra-focal image
   of the pair landing (see `doLatissAosFanout()`); there is no step1b
   and no RubinTV pipeline selection
+
+### AOS blitz pipelines
+
+`AOS_BLITZ_BIN_1` and `AOS_BLITZ_BIN_2` (unbinned and 2x binned Danish fits,
+the donut_viz blitz pipeline with `wavefrontFit.binning` overridden) run
+ts_wep's `DonutBlitzCornerTask`: ISR, donut selection, cutouts and Zernike
+fitting for all the corner sensors in one visit-level quantum, forking across
+the pod's cores (`LIMITS_CPU`) and writing no intermediates. They are selected
+like any other AOS pipeline, through RubinTV's AOS pipeline control, and are
+only used for non-calibration, non-FAM images; see
+[Detector Fanout](#detector-fanout) for how they are dispatched. The code
+recognises blitz and shadow pipelines by the names of their pipeline files
+(`PipelineComponents.isBlitz` and `isShadow`).
+
+**Outputs.** Blitz writes a per-donut `donutBlitzCornerResults` catalog, the
+`aggregateAOSVisitTable*` tables and its own diagnostic plots, which it also
+uploads. With `doZernikesOutput` on it also writes the per-corner `zernikes`
+tables MTAOS reads, keyed on the extra-focal detector. The donut_viz pipeline
+turns it off so that blitz can run alongside the regular AOS pipelines, which
+write `zernikes` too, so selecting blitz leaves MTAOS without Zernikes.
+
+There is no step1b. An image whose selected AOS pipeline is blitz also has no
+post-ISR images for the corner sensors (so they are missing from the focal
+plane mosaic), no Zernikes in ConsDB, no residual AOS FWHM or donut blur, no
+predicted-FWHM plots, and no `aos_timing` plot.
+
+**Shadows.** The `AOS_BLITZ_SHADOW_BIN_1`/`_2` pipelines run alongside a
+selected non-blitz pipeline rather than instead of it. They are donut_viz's
+`lsstCamRapidAnalysisPipeline_blitz_shadow_Bin{1,2}x.yaml`, which import the
+blitz pipeline without `formatBlitzTask` and with `doZernikesOutput` and
+`plot.doRubinTVUpload` off, so a shadow writes only blitz-named datasets (its
+catalog and plots, seen only in the butler), uploads nothing and announces
+nothing to MTAOS. `aosLSSTCamShadowPipeline` in the site config names the
+shadow to run, or `null` for none; the head node won't start if it names
+anything else.
+
+**Quantum graph.** The worker waits for the corner sensors' raws to land, for
+as long as any worker waits for a raw, then processes whichever are there.
+It builds an `AllDimensionsQuantumGraphBuilder` graph constrained to the
+exposure's corner detectors and to `visit` = the exposure ID. The visit
+constraint matters: an exposure in a multi-exposure sequence also belongs to
+the sequence's `by-seq-start-end` visit, named after its first exposure, which
+would otherwise get a second quantum writing results under the wrong visit.
+
+**Calib caching.** Because one quantum reads every corner sensor's calibs, the
+worker's caching butler holds each per-detector input of the blitz pipelines
+for all 8 corner sensors, and the per-filter ones (flats and intrinsic
+Zernikes) for all 6 filters (`getPerDetectorCacheSizes()`), so that each calib
+is read only once. The pod's memory allowance has to cover this.
 
 ### Step1b (per-visit, sequential)
 
@@ -352,6 +376,28 @@ At the summit, the local bucket is on-site S3 and the remote is USDF (via
 squid proxy). This ensures the frontend gets data immediately from local S3
 while remote backup happens asynchronously.
 
+## Performance Monitoring
+
+`PerformanceMonitor` (`performance.py`, LSSTCam only) shows where each
+exposure's processing time went, from the logs its tasks left in the butler.
+For each exposure it uploads a Gantt chart of all the tasks
+(`timing_diagram`) and a plot of the AOS tasks on each corner sensor
+(`aos_timing`), and writes the task runtimes and failures to RubinTV's RA
+Performance page. It doesn't run live: at sunrise, at the summit and test
+stands, the cleanup pod queues the whole night's exposures for it
+(`TempFileCleaner.launchPerformanceAnalysis()`).
+
+- **Time origin.** Times are plotted from shutter close, unless processing
+  started more than `MAX_LIVE_PROCESSING_DELAY` (10 minutes) after it, as it
+  does when an exposure is reprocessed or replayed by the CI suite. The plots
+  then start from the beginning of processing, say how late that was, and
+  leave out the readout and ingest times (`getTimeOrigin()`).
+- **Blitz.** A blitz quantum isn't per-detector, so `aos_timing` draws it as
+  one bar above the corner sensors, split into the stages of
+  `DonutBlitzCornerTask`. `BLITZ_STAGE_MARKERS` finds the stages by matching
+  ts_wep's log messages, as the parent quantum's log is the only record of
+  them; if ts_wep rewords one, its stage merges into the stage before.
+
 ## Configuration
 
 `LocationConfig` (in `locationConfig.py`) is the central configuration object. It reads
@@ -422,12 +468,13 @@ When a new exposure arrives, `doDetectorFanout()` in the head node:
    one exposure-level payload to a single `AOS_BLITZ_WORKER` and writes no
    expected detectors, so nothing waits on the corner sensors: no AOS gather
    fires, and the post-ISR mosaic doesn't wait for corner images that blitz
-   never writes. The worker reports a visit-level step1a for "AOS" and the
-   Zernike count for MTAOS itself (see
+   never writes. The worker itself reports a visit-level step1a for "AOS" and,
+   if its pipeline writes `zernikes`, their count for MTAOS (see
    [redis-coordination.md](redis-coordination.md)). When a non-blitz
    pipeline is selected and the site configures a shadow, non-calibration
    images also get a `dispatchAosBlitz()` for the shadow, after the
-   per-detector payloads.
+   per-detector payloads. If no blitz worker exists, the payload is
+   dropped, after the same startup retry as the per-detector ones.
 
 2. **Imaging detectors**: gets the enabled detector list from
    `CameraControlConfig`, creates a `Payload` per detector, and writes
@@ -532,7 +579,8 @@ downstream processing via Redis:
   (`PSF_PLOTTER`, `FWHM_PLOTTER`, `ZERNIKE_PREDICTED_FWHM_PLOTTER`) via
   `RedisHelper.getSingleWorker()` and enqueues a visit-level `Payload`
   on that pod's queue
-- AOS step1b completion reports the Zernike count to MTAOS
+- AOS step1b completion triggers nothing; the head node sent MTAOS its
+  Zernike count when it dispatched the step1b
 
 ### PostISR Mosaic Dispatch
 
