@@ -16,9 +16,9 @@ When a change touches the shape of the system, update the relevant doc
 
 | File | Covers |
 |------|--------|
-| [architecture/architecture.md](../../../architecture/architecture.md) | Overall system design, pod types/flavors, pipeline stages, focal plane layout, detector fanout, gather mechanism, exposure flow |
+| [architecture/architecture.md](../../../architecture/architecture.md) | Overall system design, pod types/flavors, pipeline stages, focal plane layout, detector fanout, gather mechanism, exposure flow, plotting and one-off pods, supporting services, uploads, configuration |
 | [architecture/redis-coordination.md](../../../architecture/redis-coordination.md) | Redis key names/formats/TTLs, work distribution, pod health, task tracking, control signals |
-| [architecture/testing.md](../../../architecture/testing.md) | Unit tests, CI integration suite, CI phases, test data, mocking patterns |
+| [architecture/testing.md](../../../architecture/testing.md) | Unit tests, GitHub workflows, CI integration suite, CI phases, test data, mocking patterns |
 
 ## Change → doc mapping
 
@@ -33,7 +33,10 @@ multiple rows, update **all** the named docs.
 | Head node or worker event loop logic | `architecture.md` |
 | Focal plane control or detector fanout logic | `architecture.md` |
 | Payload serialization format | `architecture.md` |
-| Test infrastructure or CI phases | `testing.md` |
+| Plotting, one-off or guider pods, or the post-processing of a task | `architecture.md` |
+| Metadata servers, butler watcher, cluster manager or cleanup pods | `architecture.md` |
+| Where uploads go, RubinTV's metadata tables, or per-site behaviour | `architecture.md` |
+| Test files, test infrastructure, GitHub workflows or CI phases | `testing.md` |
 
 If the change doesn't fit any of these rows, the architecture docs
 probably don't need updating — but skim the headings of the relevant doc
