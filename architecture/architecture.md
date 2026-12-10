@@ -553,7 +553,8 @@ and plots of their motion, flux and PSF.
 tasks make and upload them when `doRubinTVUpload` is on, importing
 `MultiUploader`, `makePlotFile` and `getAutomaticLocationConfig` from this
 package to do it. Those imports are in a `try` block, so moving or renaming any
-of the three breaks nothing until the pipelines run.
+of the three breaks nothing until the tasks are created, on the pods.
+`tests/test_externalImports.py` pins them.
 
 **ConsDB** rows are only written at the summit, BTS and TTS. Most come from
 [post-processing](#quantum-post-processing), but the one-off processors, guider
