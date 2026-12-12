@@ -58,6 +58,18 @@ _LOG = logging.getLogger(__name__)
 
 SEQNUM_MAX = 99999
 
+# The crop, caption and compass positions in _convertAndAnnotate() were laid
+# out for the Canon EOS 5D Mark IV's medium JPEG. Images of any other size are
+# rescaled onto this geometry first, so a camera with a different sensor
+# resolution (e.g. the Canon EOS R6 Mark III's 6960x4640) lines up the same.
+ALL_SKY_REFERENCE_WIDTH = 4464
+ALL_SKY_REFERENCE_HEIGHT = 2976
+# Extra magnification for images not already at the reference size. 1.0 keeps
+# the lens's own framing: the R6 Mark III's EF 8-15mm at 8 mm shows the whole
+# fisheye circle inside the crop. 1.18 reproduces the 5D Mark IV's framing at
+# 9 mm, which clipped the circle at the edges of the crop.
+ALL_SKY_EXTRA_ZOOM = 1.0
+
 
 def _createWritableDir(path: str) -> None:
     """Create a writeable directory with the specified path.
@@ -197,9 +209,51 @@ def getDateTimeFromExif(filename: str, logger: Logger | None = None) -> tuple[st
     return "", ""
 
 
+def _getRescaleArgs(width: int, height: int, extraZoom: float = ALL_SKY_EXTRA_ZOOM) -> list[str]:
+    """Get the ImageMagick arguments that bring an all sky image onto the
+    reference geometry assumed by the crop and annotation positions.
+
+    The image is scaled so that its height matches the reference height,
+    times ``extraZoom``, then cropped (or padded with black) about its centre
+    to the reference size. Images already at the reference size are left
+    untouched, whatever ``extraZoom`` is.
+
+    Parameters
+    ----------
+    width : `int`
+        The width of the input image, in pixels.
+    height : `int`
+        The height of the input image, in pixels.
+    extraZoom : `float`, optional
+        Extra magnification for images not at the reference size.
+
+    Returns
+    -------
+    args : `list` [`str`]
+        The ImageMagick arguments, empty if no rescaling is needed.
+    """
+    if (width, height) == (ALL_SKY_REFERENCE_WIDTH, ALL_SKY_REFERENCE_HEIGHT):
+        return []
+    scale = extraZoom * ALL_SKY_REFERENCE_HEIGHT / height
+    newWidth = round(width * scale)
+    newHeight = round(height * scale)
+    return [
+        f"-resize {newWidth}x{newHeight}!",
+        "-background black",
+        "-gravity center",
+        f"-extent {ALL_SKY_REFERENCE_WIDTH}x{ALL_SKY_REFERENCE_HEIGHT}",
+        "+gravity",  # the crop and annotation offsets that follow are from the top left
+        "+repage",
+    ]
+
+
 def _convertAndAnnotate(inFilename: str, outFilename: str, textItems: Iterable[str] | None = None) -> None:
     """Convert an image file, cropping and stretching for correctly for use
     in the all sky cam TV channel.
+
+    Images that aren't at the reference size (the 5D Mark IV's medium JPEG)
+    are first rescaled onto it, so the crop and annotations land in the same
+    place for every camera.
 
     Parameters
     ----------
@@ -213,9 +267,12 @@ def _convertAndAnnotate(inFilename: str, outFilename: str, textItems: Iterable[s
     """
     imgSize = 2970
     xCrop = 747
+    with Image.open(inFilename) as img:
+        width, height = img.size
     cmd = [
         "convert",
         inFilename,
+        *_getRescaleArgs(width, height),
         f"-crop {imgSize}x{imgSize}+{xCrop}+0",  # crops to square
         "-contrast-stretch .5%x.5%",  # approximately the same as 99.5% scale in ds9
     ]
