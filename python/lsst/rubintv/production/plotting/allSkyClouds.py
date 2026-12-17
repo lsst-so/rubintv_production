@@ -36,6 +36,7 @@ __all__ = [
     "plotSkyImage",
     "plotExtinctionMap",
     "plotCloudTimeline",
+    "makeContactSheet",
 ]
 
 from datetime import datetime
@@ -538,3 +539,45 @@ def plotCloudTimeline(
         ax.tick_params(labelbottom=False)
     fig.text(0.07, 0.975, title, color=INK, fontsize=12, ha="left", va="top")
     fig.savefig(filename, facecolor=SURFACE)
+
+
+def makeContactSheet(rows: list[list[str]], filename: str, panelWidth: int = 480) -> None:
+    """Tile plot images into one image, one row of panels per list.
+
+    Parameters
+    ----------
+    rows : `list` [`list` [`str`]]
+        The image files of each row, left to right.
+    filename : `str`
+        The file to write.
+    panelWidth : `int`, optional
+        Width every panel is scaled to, in pixels; rows are as tall as their
+        tallest panel.
+
+    Raises
+    ------
+    ValueError
+        Raised if there are no images.
+    """
+    from PIL import Image
+
+    scaled = []
+    for row in rows:
+        scaledRow = []
+        for imageFile in row:
+            with Image.open(imageFile) as image:
+                height = round(image.height * panelWidth / image.width)
+                scaledRow.append(image.convert("RGB").resize((panelWidth, height), Image.Resampling.LANCZOS))
+        if scaledRow:
+            scaled.append(scaledRow)
+    if not scaled:
+        raise ValueError("No images to tile")
+    heights = [max(panel.height for panel in panels) for panels in scaled]
+    width = panelWidth * max(len(panels) for panels in scaled)
+    sheet = Image.new("RGB", (width, sum(heights)), SURFACE)
+    top = 0
+    for panels, height in zip(scaled, heights):
+        for column, panel in enumerate(panels):
+            sheet.paste(panel, (column * panelWidth, top))
+        top += height
+    sheet.save(filename)

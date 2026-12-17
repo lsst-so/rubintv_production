@@ -28,7 +28,8 @@ parsed wrongly; (3) metadata rows the frontend misreads (wrong time scale for
 its time-since clock, NaN instead of null, a cell flag on an unknown state);
 (4) the sky plots being mirrored or rotated, which would put the extinction
 map's clouds on the wrong side of the sky; (5) the plots failing to render
-at all; and (6) the service loop falling behind the live frame, redoing or
+at all, or the night montage losing or repeating rows; and (6) the service
+loop falling behind the live frame, redoing or
 losing frames across a restart, or uploading under the wrong names. Nothing
 here needs the rubin_allskycam package (a stand-in replaces it), real
 frames, S3 or Redis.
@@ -55,6 +56,7 @@ from lsst.rubintv.production.allSkyClouds import (
     classifyCloudBand,
     findRawFrames,
     getExposureStartTai,
+    getMontageSlot,
     getRawDirectory,
     importAllskyLive,
     makeMetadataRow,
@@ -64,6 +66,7 @@ from lsst.rubintv.production.plotting.allSkyClouds import (
     _getStateSpans,
     getCellValuesOnGrid,
     getPolarPixelCoords,
+    makeContactSheet,
     makePolarSkyGrid,
     plotCloudTimeline,
     plotExtinctionMap,
@@ -352,6 +355,38 @@ class TimelineStateSpansTestCase(unittest.TestCase):
         self.assertAlmostEqual(spans[1][0], 60.5 * minute)
 
 
+class NightMontageTestCase(unittest.TestCase):
+    """The night montage: one row per interval of the night, tiled from the
+    per-frame plots.
+    """
+
+    def test_slotsAreUtcIntervals(self) -> None:
+        # Frames in the same hour share a row; the next hour starts a new
+        # one, whatever minute the frames fall on.
+        a = getMontageSlot("2026-12-16T04:00:15.000", 60)
+        self.assertEqual(getMontageSlot("2026-12-16T04:59:45.000", 60), a)
+        self.assertEqual(getMontageSlot("2026-12-16T05:00:15.000", 60), a + 1)
+        self.assertEqual(getMontageSlot("2026-12-16T04:30:15.000", 30), 2 * a + 1)
+
+    def test_contactSheetLayout(self) -> None:
+        # Panels are scaled to one width and rows stack in order, each as
+        # tall as its tallest panel, so no panel is cropped.
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for name, size in (("a", (200, 100)), ("b", (400, 400)), ("c", (100, 100))):
+                path = os.path.join(tmp, f"{name}.png")
+                Image.new("RGB", size, "white").save(path)
+                files.append(path)
+            out = os.path.join(tmp, "sheet.png")
+            makeContactSheet([[files[0], files[1]], [files[2]]], out, panelWidth=100)
+            with Image.open(out) as sheet:
+                self.assertEqual(sheet.size, (200, 100 + 100))
+            with self.assertRaises(ValueError):
+                makeContactSheet([], out)
+
+
 class PlotSmokeTestCase(unittest.TestCase):
     """Each plot renders to a file from synthetic inputs, including the
     awkward ones: no stars, no measured cells, NaN in the timeline.
@@ -522,6 +557,8 @@ class MonitorLoopTestCase(unittest.TestCase):
                 ("cloud_timeline", 3),
                 ("extinction_map", 2),
                 ("extinction_map", 3),
+                ("night_montage", 3),
+                ("night_montage", 3),
                 ("sky_image", 2),
                 ("sky_image", 3),
             ],
@@ -529,8 +566,32 @@ class MonitorLoopTestCase(unittest.TestCase):
         for call in uploader.uploadPerSeqNumPlot.call_args_list:
             self.assertEqual(call.kwargs["instrument"], "allsky_clouds")
         self.assertEqual(uploader.uploadMetdata.call_args.args[:2], ("allsky_clouds_metadata", self.dayObs))
-        # The night report keeps the timeline for past nights.
-        self.assertEqual(uploader.uploadNightReportData.call_count, 2)
+        # The night report keeps the timeline (every frame) and the
+        # montage (every change) for past nights.
+        self.assertEqual(uploader.uploadNightReportData.call_count, 4)
+
+    def test_montageKeepsTheEarliestFrameOfEachSlot(self) -> None:
+        # Frames 2 and 3 fall in the same hour. Done newest first, 3 starts
+        # the row and 2 replaces it, so the montage shows the start of each
+        # hour whatever order frames arrive in, and is uploaded under the
+        # newest seqNum so the live tile always shows the latest version.
+        monitor, uploader = self._makeMonitor()
+        while monitor.runOnce(self.dayObs):
+            pass
+        self.assertEqual(list(monitor.getMontageFrames().values()), [2])
+        montageDir = os.path.join(monitor.getPlotDirectory(self.dayObs), "montage")
+        self.assertEqual(len(os.listdir(montageDir)), 2)
+        montageCalls = [
+            c.kwargs["seqNum"]
+            for c in uploader.uploadPerSeqNumPlot.call_args_list
+            if c.kwargs["plotName"] == "night_montage"
+        ]
+        self.assertEqual(montageCalls, [3, 3])
+        # A restart picks the kept rows up from disk.
+        restarted, _ = self._makeMonitor()
+        restarted.startNight(self.dayObs)
+        self.assertEqual(list(restarted.getMontageFrames().values()), [2])
+        self.assertEqual(uploader.uploadNightReportData.call_args.kwargs["uploadAs"], "cloud_timeline.png")
 
     def test_restartDoesNotRedoPublishedFrames(self) -> None:
         # Rows already in the night's metadata table are not reprocessed

@@ -40,6 +40,7 @@ __all__ = [
     "getRawDirectory",
     "findRawFrames",
     "getExposureStartTai",
+    "getMontageSlot",
     "makeMetadataRow",
     "importAllskyLive",
     "AllSkyCloudMonitor",
@@ -55,6 +56,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from time import sleep
 from types import ModuleType
@@ -67,7 +69,7 @@ from astropy.time import Time
 from lsst.resources import ResourcePath
 from lsst.summit.utils.dateTime import getCurrentDayObsInt
 
-from .plotting.allSkyClouds import plotCloudTimeline, plotExtinctionMap, plotSkyImage
+from .plotting.allSkyClouds import makeContactSheet, plotCloudTimeline, plotExtinctionMap, plotSkyImage
 from .predicates import raiseIf
 from .shardIo import writeMetadataShard
 from .timedServices import TimedMetadataServer
@@ -315,6 +317,26 @@ def getExposureStartTai(midTimeUtc: str, exposureTime: float) -> str:
     return (Time(midTimeUtc, scale="utc") - exposureTime / 2 * u.s).tai.isot
 
 
+def getMontageSlot(midTimeUtc: str, intervalMinutes: float) -> int:
+    """Get the night montage slot of a frame: the index of the UTC interval
+    of ``intervalMinutes`` that its mid-exposure falls in.
+
+    Parameters
+    ----------
+    midTimeUtc : `str`
+        The middle of the exposure, UTC, in ISOT format.
+    intervalMinutes : `float`
+        The length of a slot, in minutes.
+
+    Returns
+    -------
+    slot : `int`
+        The slot, counted from the Unix epoch.
+    """
+    seconds = datetime.fromisoformat(midTimeUtc).replace(tzinfo=timezone.utc).timestamp()
+    return int(seconds // (intervalMinutes * 60))
+
+
 def _roundOrNone(value: Any, digits: int) -> float | None:
     finite = _getFinite(value)
     return None if finite is None else round(finite, digits) + 0.0
@@ -410,8 +432,12 @@ class AllSkyCloudMonitor:
     Per processed frame this uploads the ``sky_image``, ``extinction_map``
     and ``cloud_timeline`` (the night so far) plots and the frame's metadata
     row, and replaces the night report's copy of the timeline, which keeps
-    it for past nights. Local plot files are kept until the next frame's are
-    made, as the remote uploads run in background threads.
+    it for past nights. The ``night_montage`` grows by a row of sky image
+    and extinction map for every ``montageIntervalMinutes`` of the night
+    (the earliest frame of each interval, kept on disk so a restart picks
+    them up), and is uploaded, with a night report copy, whenever it
+    changes. Local plot files are kept until the next frame's are made, as
+    the remote uploads run in background threads.
 
     Parameters
     ----------
@@ -426,6 +452,8 @@ class AllSkyCloudMonitor:
     """
 
     pollPeriod = 10.0
+    montageIntervalMinutes = 60.0
+    montagePanelWidth = 640
 
     def __init__(
         self,
@@ -705,6 +733,26 @@ class AllSkyCloudMonitor:
             filename=extinctionMapFile,
         )
 
+        madeFiles = [skyImageFile, extinctionMapFile]
+        if self.updateMontage(seqNum, rec["t_mid"], skyImageFile, extinctionMapFile):
+            montageFile = os.path.join(plotDir, f"night_montage_{seqNum:06}.png")
+            self.plotMontage(montageFile)
+            self.uploader.uploadPerSeqNumPlot(
+                instrument=INSTRUMENT,
+                plotName="night_montage",
+                dayObs=self.dayObs,
+                seqNum=max(self.rows),
+                filename=montageFile,
+            )
+            self.uploader.uploadNightReportData(
+                instrument=INSTRUMENT,
+                dayObs=self.dayObs,
+                filename=montageFile,
+                uploadAs="night_montage.png",
+                plotGroup="clouds",
+            )
+            madeFiles.append(montageFile)
+
         timelineFile = os.path.join(plotDir, f"cloud_timeline_{seqNum:06}.png")
         self.plotTimeline(timelineFile)
         self.uploader.uploadPerSeqNumPlot(
@@ -721,7 +769,77 @@ class AllSkyCloudMonitor:
             uploadAs="cloud_timeline.png",
             plotGroup="clouds",
         )
-        self._previousPlots = [skyImageFile, extinctionMapFile, timelineFile]
+        self._previousPlots = madeFiles + [timelineFile]
+
+    def getMontageFrames(self) -> dict[int, int]:
+        """Get the frames in tonight's night montage.
+
+        Returns
+        -------
+        frames : `dict` [`int`, `int`]
+            The seqNum of the frame kept for each montage slot.
+        """
+        assert self.dayObs is not None
+        directory = os.path.join(self.getPlotDirectory(self.dayObs), "montage")
+        frames: dict[int, int] = {}
+        if os.path.isdir(directory):
+            for fileName in os.listdir(directory):
+                match = re.match(r"^(\d+)_(\d{6})_sky_image\.png$", fileName)
+                if match:
+                    frames[int(match.group(1))] = int(match.group(2))
+        return frames
+
+    def updateMontage(self, seqNum: int, midTimeUtc: str, skyImageFile: str, extinctionMapFile: str) -> bool:
+        """Keep a frame's plots for the night montage if it is the earliest
+        of its slot so far.
+
+        Parameters
+        ----------
+        seqNum : `int`
+            The frame's seqNum.
+        midTimeUtc : `str`
+            The frame's mid-exposure time, UTC, in ISOT format.
+        skyImageFile : `str`
+            The frame's sky image plot.
+        extinctionMapFile : `str`
+            The frame's extinction map plot.
+
+        Returns
+        -------
+        changed : `bool`
+            True if the montage gained or replaced a row.
+        """
+        assert self.dayObs is not None
+        directory = os.path.join(self.getPlotDirectory(self.dayObs), "montage")
+        os.makedirs(directory, exist_ok=True)
+        slot = getMontageSlot(midTimeUtc, self.montageIntervalMinutes)
+        kept = self.getMontageFrames().get(slot)
+        if kept is not None and kept <= seqNum:
+            return False
+        for plotName, source in (("sky_image", skyImageFile), ("extinction_map", extinctionMapFile)):
+            if kept is not None:
+                os.remove(os.path.join(directory, f"{slot}_{kept:06}_{plotName}.png"))
+            shutil.copy(source, os.path.join(directory, f"{slot}_{seqNum:06}_{plotName}.png"))
+        return True
+
+    def plotMontage(self, filename: str) -> None:
+        """Tile tonight's montage frames into one image, one row per slot.
+
+        Parameters
+        ----------
+        filename : `str`
+            The file to write.
+        """
+        assert self.dayObs is not None
+        directory = os.path.join(self.getPlotDirectory(self.dayObs), "montage")
+        rows = [
+            [
+                os.path.join(directory, f"{slot}_{seqNum:06}_{plotName}.png")
+                for plotName in ("sky_image", "extinction_map")
+            ]
+            for slot, seqNum in sorted(self.getMontageFrames().items())
+        ]
+        makeContactSheet(rows, filename, self.montagePanelWidth)
 
     def formatExtinction(self, extinction: float | None) -> str | None:
         """Format an extinction for display, as an upper limit below the
