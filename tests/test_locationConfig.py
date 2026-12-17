@@ -76,6 +76,7 @@ _NON_CREATING_DIR_KEYS = (
     "starTrackerDataPath",
     "astrometryNetRefCatPath",
     "allSkyRootDataPath",
+    "allSkyCloudsCalibPath",
 )
 
 # These two accessors run _checkFile, not _checkDir, so the test must
@@ -96,6 +97,9 @@ _CREATED_DIR_KEYS = (
     "starTrackerOutputPath",
     "moviePngPath",
     "allSkyOutputPath",
+    "allSkyCloudsOutputPath",
+    "allSkyCloudsMetadataPath",
+    "allSkyCloudsMetadataShardPath",
     "nightReportPath",
     "comCamMetadataPath",
     "comCamMetadataShardPath",
@@ -146,6 +150,8 @@ def _buildFixtureConfig(rootDir: str) -> dict:
     config["bucketName"] = "fixture-bucket"
     config["binning"] = 8
     config["consDBURL"] = "http://fixture-consdb"
+    config["allSkyCloudsRawDataUri"] = "s3://fixture-lfa/AllSkyCamera/"
+    config["allSkyCloudsRawDataLayout"] = "lfa"
 
     # AOS pipeline files — accessor just returns the string, no checks.
     config["aosDataDir"] = os.path.join(rootDir, "aos_data")
@@ -202,6 +208,8 @@ class LocationConfigTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(self.locationConfig.bucketName, "fixture-bucket")
         self.assertEqual(self.locationConfig.binning, 8)
         self.assertEqual(self.locationConfig.consDBURL, "http://fixture-consdb")
+        self.assertEqual(self.locationConfig.allSkyCloudsRawDataUri, "s3://fixture-lfa/AllSkyCamera/")
+        self.assertEqual(self.locationConfig.allSkyCloudsRawDataLayout, "lfa")
         self.assertEqual(self.locationConfig.dimensionUniverseFile, self.config["dimensionUniverseFile"])
 
     def test_createdDirAccessorsCreateMissingDirs(self) -> None:

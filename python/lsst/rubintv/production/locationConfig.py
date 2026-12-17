@@ -262,6 +262,39 @@ class LocationConfig:
         self._checkDir(directory)
         return directory
 
+    # all sky cloud monitor paths
+    @cached_property
+    def allSkyCloudsRawDataUri(self) -> str:
+        return self._config["allSkyCloudsRawDataUri"]
+
+    @cached_property
+    def allSkyCloudsRawDataLayout(self) -> str:
+        return self._config["allSkyCloudsRawDataLayout"]
+
+    @cached_property
+    def allSkyCloudsCalibPath(self) -> str:
+        directory = self._config["allSkyCloudsCalibPath"]
+        self._checkDir(directory, createIfMissing=False)
+        return directory
+
+    @cached_property
+    def allSkyCloudsOutputPath(self) -> str:
+        directory = self._config["allSkyCloudsOutputPath"]
+        self._checkDir(directory)
+        return directory
+
+    @cached_property
+    def allSkyCloudsMetadataPath(self) -> str:
+        directory = self._config["allSkyCloudsMetadataPath"]
+        self._checkDir(directory)
+        return directory
+
+    @cached_property
+    def allSkyCloudsMetadataShardPath(self) -> str:
+        directory = self._config["allSkyCloudsMetadataShardPath"]
+        self._checkDir(directory)
+        return directory
+
     @cached_property
     def nightReportPath(self) -> str:
         directory = self._config["nightReportPath"]
