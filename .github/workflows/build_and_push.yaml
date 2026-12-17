@@ -72,7 +72,8 @@ jobs:
               summit_utils=lsst-so/summit_utils \
               summit_extras=lsst-so/summit_extras \
               ts_wep=lsst-ts/ts_wep \
-              donut_viz=lsst-ts/donut_viz; do
+              donut_viz=lsst-ts/donut_viz \
+              rubin_allskycam=lsst-so/rubin_allskycam; do
               name="${pair%%=*}"
               repo="${pair#*=}"
               if git ls-remote --exit-code --heads \

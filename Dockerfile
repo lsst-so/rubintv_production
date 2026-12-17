@@ -19,6 +19,7 @@ ARG tarts_ref="v4.3"
 ARG ts_ofc_ref="5245ded9c985c7707232f53f130a8cb6a402f7e1"
 ARG ts_config_mttcs_ref="ad3ef1b625f0ab5f276193987e4251db95161227"
 ARG ts_aos_ai_ref="v0.3.0"
+ARG rubin_allskycam_ref="tickets/DM-57508"
 
 ARG USER=saluser
 ENV USER=${USER}
@@ -83,6 +84,11 @@ RUN source ${WORKDIR}/loadLSST.bash && \
     pytorch_lightning \
     easyocr \
     sentry-sdk \
+    && rm -rf ~/.cache/pip
+
+RUN source ${WORKDIR}/loadLSST.bash && \
+    pip install rawpy exifread && \
+    pip install --no-deps "git+https://github.com/lsst-so/rubin_allskycam.git@${rubin_allskycam_ref}" \
     && rm -rf ~/.cache/pip
 
 # CI dev tooling, kept here so build_and_push.yaml's mypy + coverage
