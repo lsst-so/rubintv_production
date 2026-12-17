@@ -19,13 +19,13 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import asyncio
 import logging
 
 from lsst.daf.butler import Butler
 from lsst.rubintv.production.locationConfig import getAutomaticLocationConfig
 from lsst.rubintv.production.startupChecks import setupSentry
 from lsst.rubintv.production.transferAlarm import TransferAlarm
+from lsst.summit.utils.efdUtils import makeEfdClient
 from lsst.summit.utils.utils import setupLogging
 
 setupSentry()
@@ -42,5 +42,5 @@ butler = Butler.from_config(
     collections=["LSSTCam/runs/nightlyValidation", "LSSTCam/defaults"],
     instrument="LSSTCam",
 )
-alarm = TransferAlarm(butler, thresholds={"raw": 120})
-asyncio.run(alarm.run())
+alarm = TransferAlarm(butler, makeEfdClient(), thresholds={"raw": 120})
+alarm.run()

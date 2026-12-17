@@ -23,14 +23,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
-from astropy.time import Time
+from astropy.time import Time, TimeDelta
 
-from lsst.summit.utils.efdUtils import makeEfdClient
+from lsst.summit.utils.efdUtils import getEfdData
 from lsst.summit.utils.utils import computeExposureId
 
 if TYPE_CHECKING:
@@ -44,12 +44,9 @@ _LOG = logging.getLogger(__name__)
 
 INSTRUMENT = "LSSTCam"
 CONTROLLER = "O"
-END_READOUT_QUERY = (
-    "SELECT imageController, imageDate, imageNumber, timestampEndOfReadout "
-    'FROM "lsst.sal.MTCamera.logevent_endReadout" '
-    f"WHERE time > (now() - 15m) AND imageController = '{CONTROLLER}' "
-    "ORDER BY time DESC"
-)
+END_READOUT_TOPIC = "lsst.sal.MTCamera.logevent_endReadout"
+END_READOUT_COLUMNS = ["imageController", "imageDate", "imageNumber", "timestampEndOfReadout"]
+LOOKBACK = TimeDelta(15 * 60, format="sec")
 # R22_S11, at the centre of the focal plane.
 DETECTOR = 94
 PROCESSED_OBSERVATION_TYPES = ("acq", "science")
@@ -86,6 +83,8 @@ class TransferAlarm:
     ----------
     butler : `lsst.daf.butler.Butler`
         Butler to search for the datasets.
+    efdClient : `lsst_efd_client.EfdClient`
+        Client for the EFD that holds the camera's endReadout events.
     thresholds : `dict` [`str`, `float`]
         Seconds after the end of readout that a dataset may be missing before
         it is warned about, keyed by dataset type name.
@@ -93,39 +92,49 @@ class TransferAlarm:
         Seconds between polls.
     """
 
-    def __init__(self, butler: Butler, thresholds: Mapping[str, float], pollInterval: float = 120) -> None:
+    def __init__(
+        self,
+        butler: Butler,
+        efdClient: EfdClient,
+        thresholds: Mapping[str, float],
+        pollInterval: float = 120,
+    ) -> None:
         self.butler = butler
+        self.efdClient = efdClient
         self.thresholds = dict(thresholds)
         self.pollInterval = pollInterval
         self.dayObs: int | None = None
         self.warnedExpIds: dict[str, set[int]] = {datasetType: set() for datasetType in self.thresholds}
 
-    async def run(self) -> None:
+    def run(self) -> None:
         """Poll for missing datasets forever."""
         for datasetType, threshold in self.thresholds.items():
             _LOG.info(f"Dataset {datasetType} configured with timeout {threshold} seconds")
 
-        # The client must be made inside a running event loop.
-        efdClient = makeEfdClient()
         while True:
-            await self.checkRecentExposures(efdClient)
-            await asyncio.sleep(self.pollInterval)
+            self.checkRecentExposures()
+            time.sleep(self.pollInterval)
 
-    async def checkRecentExposures(self, efdClient: EfdClient) -> None:
-        """Warn about recently read out exposures with overdue datasets.
-
-        Parameters
-        ----------
-        efdClient : `lsst_efd_client.EfdClient`
-            Client for the EFD that holds the camera's endReadout events.
-        """
-        readouts = await efdClient.influxql_query(END_READOUT_QUERY)
-        if len(readouts) == 0:
+    def checkRecentExposures(self) -> None:
+        """Warn about recently read out exposures with overdue datasets."""
+        now = Time.now()
+        readouts = getEfdData(
+            self.efdClient,
+            END_READOUT_TOPIC,
+            columns=END_READOUT_COLUMNS,
+            begin=now - LOOKBACK,
+            end=now,
+            warn=False,
+        )
+        if not readouts.empty:
+            readouts = readouts[readouts["imageController"] == CONTROLLER]
+        if readouts.empty:
             return
 
-        # Rows are newest first: keep only the latest dayObs.
-        latestImageDate = readouts["imageDate"].iloc[0]
-        readouts = readouts[readouts["imageDate"] == latestImageDate].drop_duplicates("imageNumber")
+        # Rows are oldest first: keep only the latest dayObs.
+        latestImageDate = readouts["imageDate"].iloc[-1]
+        readouts = readouts[readouts["imageDate"] == latestImageDate]
+        readouts = readouts.drop_duplicates("imageNumber", keep="last")
         dayObs = int(latestImageDate)
         if dayObs != self.dayObs:
             _LOG.info(f"Rolling over to day_obs {dayObs}")
@@ -134,7 +143,7 @@ class TransferAlarm:
                 warned.clear()
 
         readoutEnds = Time(readouts["timestampEndOfReadout"].to_numpy(), format="unix_tai")
-        ages = (Time.now() - readoutEnds).to_value("s")
+        ages = (now - readoutEnds).to_value("s")
         secondsSinceReadout = {
             computeExposureId(INSTRUMENT, CONTROLLER, dayObs, int(seqNum)): float(age)
             for seqNum, age in zip(readouts["imageNumber"], ages)
