@@ -88,8 +88,8 @@ hand the user the exact commands to run themselves.
 
 ## This is an application, not a library
 
-`rubintv_production` is the *end consumer* of everything it imports. Nothing
-external imports from this package — there are no downstream library users,
+`rubintv_production` is the *end consumer* of everything it imports. Almost
+nothing external imports from this package — there are no downstream library users,
 no API contract to preserve across releases, no `__all__` exposed for
 third-party reuse. The package is shipped as a set of pod images that run
 the scripts in `scripts/`, and that is the only consumer.
@@ -121,7 +121,7 @@ Detailed architecture docs live in `architecture/`:
 - [Testing Guide](architecture/testing.md) - unit tests, CI integration suite,
   and how to run them
 
-These docs must stay in sync with the code; the `rubintv-architecture-sync`
+These docs must stay in sync with the code; the `rapid-analysis-architecture-sync`
 skill describes when and how to update them alongside a code change.
 
 ## Quick Orientation
@@ -138,35 +138,50 @@ python/lsst/rubintv/production/   # Main Python package
   baseChannels.py                  # BaseChannel, BaseButlerChannel - worker bases
   locationConfig.py                # LocationConfig - central path/config manager
   startupChecks.py                 # Pre-flight checks run by pod scripts at boot
+  packageVersions.py               # Package versions, and the Dockerfile cross-check
   butlerQueries.py                 # Helpers that touch a Butler (kept isolated)
   utils.py                         # Small middleware helpers (no Butler needed)
   predicates.py                    # Boolean helpers: isCalibration, isWepImage, ...
   parsers.py                       # JSON parsers, NumpyEncoder, sanitizeNans
   formatters.py                    # Filename, title and lookup formatters
-  shardIo.py                       # Read/write/merge metadata JSON "shards"
+  shardIo.py                       # Read/write metadata JSON "shards"
   timing.py                        # logDuration, timeFunction, BoxCarTimer
+  resources.py                     # Paths in, and listing of, the S3 scratch area
   uploaders.py                     # S3Uploader, MultiUploader - cloud uploads
-  aos.py                           # AOS donut/zernike processing & plotting
+  channels.py                      # Channel definitions for RubinTV frontend
+  oneOffProcessing.py              # OneOffProcessor - single-detector metadata & plots
+  guiders.py                       # GuiderWorker - guider analysis
+  aos.py                           # PSF, FWHM, predicted-FWHM and radial plotters
   aosUtils.py                      # AOS helper functions (DOF parsing, etc.)
   aosRecipes.py                    # Zernike post-processing recipes
-  timedServices.py                 # TimedMetadataServer, TMA telemetry
-  consdbUtils.py                   # ConsDBPopulator - consolidated DB writes
-  channels.py                      # Channel definitions for RubinTV frontend
+  mountTorques.py                  # AuxTel mount errors
   performance.py                   # PerformanceMonitor - pipeline timing metrics
+  plotting/                        # Mosaics and night reports
+  consdbUtils.py                   # ConsDBPopulator - consolidated DB writes
+  exposureLogUtils.py              # Messages from the exposure log
+  timedServices.py                 # TimedMetadataServer, TMA telemetry
   cleanup.py                       # TempFileCleaner - daily housekeeping
-  clusterManagement.py             # Worker-set and cluster-layout dataclasses
-  workerSets.py                    # WorkerSet registry helpers
-  plotting/                        # Night reports, mosaics, focal plane plots
+  clusterManagement.py             # ClusterManager - restarts and rebalances workers
+  workerSets.py                    # WorkerSet - the pods in each set of workers
+  allSky.py                        # All-sky camera stills and movies
+  starTracker.py                   # Star tracker processing (not deployed)
+  rubinTv.py                       # NightReportChannel (not deployed)
+  highLevelTools.py                # Tools to run by hand, e.g. ConsDB backfills
 
 scripts/                           # Entry points per instrument
   LSSTCam/                         # ~26 scripts (head node, workers, plotters)
   LATISS/                          # AuxTel scripts
-  LSSTComCam/, LSSTComCamSim/      # ComCam scripts
+  LSSTComCam/, LSSTComCamSim/      # ComCam scripts (dead)
   summit/                          # Summit-only entry points (e.g. auxTel/, misc/)
+  admin/                           # Scripts to run by hand
 
-config/                            # Per-environment YAML configs
+pipelines/                         # The calibration pipelines, wrapping drp_pipe's
+
+config/                            # Per-site YAML configs
   config_summit.yaml               # Production (summit)
+  config_bts.yaml, config_tts.yaml # Base and Tucson test stands
   config_usdf.yaml                 # US Data Facility (SLAC)
+  config_usdf_testing.yaml         # The CI integration suite
 
 tests/                             # Unit tests
 tests/ci/                          # CI integration suite
@@ -176,7 +191,7 @@ tests/ci/                          # CI integration suite
 
 ## Key Concepts
 
-- **Instrument**: Camera being processed (LSSTCam, LATISS, LSSTComCam, etc.)
+- **Instrument**: Camera being processed (LSSTCam or LATISS)
 - **Butler**: LSST's data access layer for reading/writing datasets
 - **Exposure / Visit**: A single shutter opening / logical observation grouping
 - **dayObs**: Integer date (YYYYMMDD) identifying an observing night
@@ -231,6 +246,7 @@ when their triggering context matches:
 - **rapid-analysis-code-style** — naming, formatting, type annotation, and
   docstring conventions when writing or editing Python here.
 - **rapid-analysis-testing** — the manual validation loop (mypy + pytest)
-  to run after editing Python, since neither pre-commit nor CI runs them.
+  to run after editing Python, since pre-commit runs neither, and CI only does
+  once the image is built and pushed.
 - **rapid-analysis-architecture-sync** — keeping `architecture/*.md` in
   step with code changes that touch the system's shape.

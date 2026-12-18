@@ -1,13 +1,14 @@
 ---
 name: rapid-analysis-testing
-description: Validate Python changes in the rapid analysis backend before declaring a task done, and write new tests with their intent visible in the source. Neither pre-commit nor CI runs mypy or the unit tests in this repo, so validation is manual and easy to skip — this skill is the checklist. Use this skill whenever you have finished editing Python under python/lsst/rubintv/production/, scripts/, or tests/ and are about to hand the task back to the user; when the user asks to "run the tests", "type check", "run mypy", "validate", or "check my changes"; when you are about to stage a commit of Python changes; or when you are adding a new test or test case. Does NOT cover the CI integration suite as a routine step — that is a heavier separate command, only run when explicitly asked.
+description: Validate Python changes in the rapid analysis backend before declaring a task done, and write new tests with their intent visible in the source. Pre-commit runs neither mypy nor the unit tests, and CI only runs them once it has built and pushed the image, so validation is manual and easy to skip — this skill is the checklist. Use this skill whenever you have finished editing Python under python/lsst/rubintv/production/, scripts/, or tests/ and are about to hand the task back to the user; when the user asks to "run the tests", "type check", "run mypy", "validate", or "check my changes"; when you are about to stage a commit of Python changes; or when you are adding a new test or test case. Does NOT cover the CI integration suite as a routine step — that is a heavier separate command, only run when explicitly asked.
 ---
 
 # Rapid Analysis: Validating Python Changes
 
-Neither pre-commit nor CI runs `mypy` or the unit tests for this repo. That
-means type errors and broken tests can land silently on main unless someone
-runs them by hand. **You** are that someone whenever you edit Python here.
+Pre-commit runs neither `mypy` nor the unit tests. CI runs both, but only at
+the end of a long image build, and after that image has been pushed. So type
+errors and broken tests can reach a deployable image unless someone runs them
+by hand first. **You** are that someone whenever you edit Python here.
 
 Reference material (what test files exist, mocking patterns, CI phases) lives
 in [architecture/testing.md](../../../architecture/testing.md). This skill
@@ -26,10 +27,10 @@ source ~/stack.sh && . ~/setup_packages.sh && mypy
 ```
 
 Run from the repo root with no arguments. The `mypy.ini` config sets
-`files = scripts/, tests/` and `mypy_path = python`, which together cover
-the whole package plus scripts and tests. **Passing a specific path (e.g.
-`mypy python/...`) will miss errors in the paths you didn't name** — don't
-do that, use the config.
+`files = python/, scripts/, tests/`, which covers the whole package plus
+scripts and tests, apart from `uploaders.py`, which it excludes. **Passing a
+specific path (e.g. `mypy python/...`) will miss errors in the paths you
+didn't name** — don't do that, use the config.
 
 Expected clean output: `Success: no issues found in N source files`.
 
@@ -78,13 +79,14 @@ source ~/stack.sh && . ~/setup_packages.sh && pytest tests/ -q -n logical
 
 Tests that need a live Butler (see the table in
 [architecture/testing.md](../../../architecture/testing.md)) are skipped
-automatically off-summit — that's expected, not a failure.
+automatically everywhere but USDF — that's expected, not a failure.
 
 ## When to run the CI integration suite
 
 The CI suite (`tests/ci/test_rapid_analysis.py`) spins up a real Redis
 server and runs the full distributed pipeline end-to-end. It takes many
-minutes and is heavier than the unit suite. Only run it when:
+minutes and is heavier than the unit suite. It only runs at USDF; anywhere
+else, give the user the command instead. Only run it when:
 
 - The user explicitly asks ("run the CI suite", "validate with CI", etc.).
 - The change touches the head-node / worker event loop, payload

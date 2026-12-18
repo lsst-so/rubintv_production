@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from lsst_efd_client import EfdClient
 
     from lsst.daf.butler import Butler, ButlerLogRecords, DatasetRef, DimensionRecord
+    from lsst.daf.butler.logging import ButlerLogRecord
     from lsst.pipe.base.pipeline_graph import TaskNode
 
     from .payloads import Payload
@@ -90,6 +91,31 @@ AOS_TASK_COLORS = [
 OODS_DOT_COLOR = "tab:purple"
 BUTLER_DOT_COLOR = "tab:orange"
 S3_DOT_COLOR = "cyan"
+
+MAX_LIVE_PROCESSING_DELAY = timedelta(minutes=10)
+
+BLITZ_STAGE_COLORS = [
+    "#8dd3c7",
+    "#bebada",
+    "#fdb462",
+    "#80b1d3",
+    "#b3de69",
+    "#fccde5",
+    "#ffed6f",
+    "#d9d9d9",
+]
+
+BLITZ_STAGE_MARKERS: dict[str, tuple[tuple[str, str], ...]] = {
+    "donutBlitzCornerTask": (
+        ("", "prep"),
+        ("DonutBlitzCornerTask.runQuantum()", "read inputs"),
+        ("butlerQC.get timing", "refcats"),
+        ("Running cutout workers", "ISR + cutouts"),
+        ("WF dispatch", "WF fit"),
+        ("WF results", "catalog + plots"),
+        ("run() execution", "write"),
+    ),
+}
 
 COLORMAP = get_multiband_plot_colors()
 COLORMAP["unknown"] = "#FDFDFD"  # very slightly off-white
@@ -315,6 +341,76 @@ def makeTitle(record: DimensionRecord) -> str:
     return title
 
 
+@dataclass(frozen=True)
+class TimeOrigin:
+    """
+    The time a run's task timings are plotted from.
+
+    Parameters
+    ----------
+    time : `datetime.datetime`
+        The origin, timezone-aware.
+    processingDelay : `datetime.timedelta` or `None`
+        How long after shutter close the processing started, if that was too
+        long after for it to have been live, otherwise `None`.
+    """
+
+    time: datetime
+    processingDelay: timedelta | None
+
+
+def getTimeOrigin(expRecord: DimensionRecord, taskResults: Iterable[TaskResult]) -> TimeOrigin:
+    """
+    Get the time to plot a run's task timings from.
+
+    That is shutter close for an exposure processed live. One processed more
+    than ``MAX_LIVE_PROCESSING_DELAY`` after it was taken, whether reprocessed,
+    caught up after an outage, or replayed by the CI suite, has task timings
+    unrelated to its readout and ingest, so they are plotted from the start of
+    its processing instead.
+
+    Parameters
+    ----------
+    expRecord : `DimensionRecord`
+        The exposure or visit record.
+    taskResults : `Iterable` [`TaskResult`]
+        The results of the tasks which processed it.
+
+    Returns
+    -------
+    origin : `TimeOrigin`
+        The time to plot from, and the processing delay if not live.
+    """
+    shutterClose = expRecord.timespan.end.utc.to_datetime(timezone=timezone.utc)
+    starts = [tr.startTimeOverall for tr in taskResults if tr.startTimeOverall is not None]
+    if not starts or min(starts) - shutterClose <= MAX_LIVE_PROCESSING_DELAY:
+        return TimeOrigin(shutterClose, None)
+    return TimeOrigin(min(starts), min(starts) - shutterClose)
+
+
+def formatDelay(delay: timedelta) -> str:
+    """
+    Format a processing delay for a plot.
+
+    Parameters
+    ----------
+    delay : `datetime.timedelta`
+        The delay.
+
+    Returns
+    -------
+    text : `str`
+        The delay in the largest of minutes, hours or days that reads as at
+        least two of them.
+    """
+    hours = delay.total_seconds() / 3600
+    if hours >= 48:
+        return f"{hours / 24:.1f} days"
+    if hours >= 2:
+        return f"{hours:.1f} hours"
+    return f"{hours * 60:.0f} minutes"
+
+
 def plotGantt(
     expRecord: DimensionRecord,
     taskResults: list[TaskResult],
@@ -328,7 +424,9 @@ def plotGantt(
 
     For each task, puts a vertical mark at the absolute start and end time,
     and a horizontal bar in the middle of that region, with a width of the
-    standard deviation of the time taken by that task.
+    standard deviation of the time taken by that task. Seconds are counted
+    from the origin `getTimeOrigin` gives, and shutter close is marked only
+    if that is it.
 
     Parameters
     ----------
@@ -366,11 +464,11 @@ def plotGantt(
         and isinstance(tr.endTimeOverall, datetime)
         and tr.taskName not in ignoreTasks
     ]
-    shutterClose: datetime = expRecord.timespan.end.utc.to_datetime()
-    if runningCI():
-        shutterClose = min(tr.startTimeOverall for tr in valid if tr.startTimeOverall is not None)
-        shutterClose = shutterClose - timedelta(seconds=10)  # to make the plots legible in CI
-    shutterCloseNum = mdates.date2num(shutterClose)
+    origin = getTimeOrigin(expRecord, valid)
+    isLive = origin.processingDelay is None
+    originNum = mdates.date2num(origin.time)
+    if origin.processingDelay is not None:
+        timings = [*timings, f"Processed {formatDelay(origin.processingDelay)} after shutter close"]
 
     for i, tr in enumerate(valid):
         startNum = mdates.date2num(tr.startTimeOverall)
@@ -403,11 +501,8 @@ def plotGantt(
         lbl.set_horizontalalignment("left")
         lbl.set_rotation_mode("anchor")
 
-    # Shutter-close reference line
-    ax.axvline(x=shutterCloseNum, color="r", linestyle="--", alpha=0.7, label="Shutter Close")
-
-    # legend & stats boxes
-    ax.legend(loc="upper right", fontsize="small")  # moved to top-right
+    if isLive:
+        ax.axvline(x=originNum, color="r", linestyle="--", alpha=0.7, label="Shutter Close")
 
     textBoxText = "\n".join(timings)
     if textBoxText:
@@ -421,33 +516,32 @@ def plotGantt(
             bbox=dict(facecolor="w", alpha=0.8),
         )
 
-    # Semi-transparent grid every 30 s after shutterClose
+    # Semi-transparent grid every 30 s after the origin
     if valid:
         lastEndNum = max(mdates.date2num(tr.endTimeOverall) for tr in valid)
         stepDays = 30 / (24 * 60 * 60)  # 30 s in Matplotlib date units
-        t = shutterCloseNum + stepDays
+        t = originNum + stepDays
         while t <= lastEndNum:
             ax.axvline(x=t, color="gray", linestyle=":", alpha=0.4, lw=0.5)
             t += stepDays
 
         def date2sec(x: float) -> float:
-            return (x - shutterCloseNum) * 24 * 60 * 60
+            return (x - originNum) * 24 * 60 * 60
 
         def sec2date(x: float) -> float:
-            return shutterCloseNum + x / (24 * 60 * 60)
+            return originNum + x / (24 * 60 * 60)
 
         secax = ax.secondary_xaxis("bottom", functions=(date2sec, sec2date))  # type: ignore[arg-type]
-        secax.set_xlabel("Time (seconds from shutter close)")
+        secax.set_xlabel(f"Time (seconds from {'shutter close' if isLive else 'processing start'})")
 
     fig.tight_layout()
     # Legend for shutter close and grid lines
-    from matplotlib.lines import Line2D
-
-    legend_elements = [
-        Line2D([0], [0], color="r", linestyle="--", alpha=0.9, label="Shutter Close"),
-        Line2D([0], [0], color="gray", linestyle=":", alpha=0.7, lw=0.5, label="30s intervals"),
-    ]
-    ax.legend(handles=legend_elements, loc="upper right", fontsize="small")
+    legendElements = [Line2D([0], [0], color="gray", linestyle=":", alpha=0.7, lw=0.5, label="30s intervals")]
+    if isLive:
+        legendElements.insert(
+            0, Line2D([0], [0], color="r", linestyle="--", alpha=0.9, label="Shutter Close")
+        )
+    ax.legend(handles=legendElements, loc="upper right", fontsize="small")
 
     # Create a separate title outside the plot area
     title = makeTitle(expRecord)
@@ -484,9 +578,6 @@ def calcTimeSinceShutterClose(
     """
     if startOrEnd not in ["start", "end"]:
         raise ValueError(f"Invalid option {startOrEnd=}")
-
-    if runningCI():  # pretend old data is recent for CI so plots are legible
-        return 10.0
 
     if taskResult.startTimeOverall is None:  # if it has a start it has an end, and vice versa
         log = logging.getLogger("lsst.rubintv.production.performance.calcTimeSinceShutterClose")
@@ -770,6 +861,101 @@ class AosMetrics:
     s3UploadTimes: dict[int, float]
 
 
+@dataclass(frozen=True)
+class TimingSegment:
+    """
+    A labelled span of a task's runtime.
+
+    Parameters
+    ----------
+    label : `str`
+        What the task was doing.
+    start : `float`
+        When the span started, in seconds since the reference time.
+    end : `float`
+        When the span ended, in seconds since the reference time.
+    """
+
+    label: str
+    start: float
+    end: float
+
+
+def splitLogIntoStages(
+    logs: Iterable[ButlerLogRecord], markers: Iterable[tuple[str, str]], t0: datetime
+) -> list[TimingSegment]:
+    """
+    Split a quantum's log into consecutive labelled stages.
+
+    Each stage starts at the first record, from the previous stage's start
+    on, whose message contains the stage's marker, and runs until the next
+    stage found starts, or to the final record for the last one. An empty
+    marker matches the first record. A stage whose marker is never found is
+    merged into the one before it, so a change to the task's log messages
+    coarsens the split rather than breaking it. Markers are matched anywhere
+    in the message, as the task may colour its log lines.
+
+    Parameters
+    ----------
+    logs : `Iterable` [`lsst.daf.butler.logging.ButlerLogRecord`]
+        The quantum's log records, in the order they were emitted.
+    markers : `Iterable` [`tuple` [`str`, `str`]]
+        The ``(marker, label)`` pair for each stage, in the order they run.
+    t0 : `datetime.datetime`
+        The time to measure the stages from.
+
+    Returns
+    -------
+    stages : `list` [`TimingSegment`]
+        The stages found, in order, omitting any of zero duration.
+    """
+    records = list(logs)
+    if not records:
+        return []
+
+    starts: list[tuple[datetime, str]] = []
+    searchFrom = 0
+    for marker, label in markers:
+        for index in range(searchFrom, len(records)):
+            if marker in records[index].message:
+                starts.append((records[index].asctime, label))
+                searchFrom = index
+                break
+
+    ends = [start for start, _ in starts[1:]] + [records[-1].asctime]
+    return [
+        TimingSegment(label, (start - t0).total_seconds(), (end - t0).total_seconds())
+        for (start, label), end in zip(starts, ends)
+        if end > start
+    ]
+
+
+def getBlitzSegments(blitzLogs: dict[str, ButlerLogRecords], t0: datetime) -> list[TimingSegment]:
+    """
+    Get the stages of the blitz tasks which ran, in time order.
+
+    Tasks in ``BLITZ_STAGE_MARKERS`` are split into their stages, and any
+    other task is a single stage named after it.
+
+    Parameters
+    ----------
+    blitzLogs : `dict` [`str`, `lsst.daf.butler.logging.ButlerLogRecords`]
+        The log of each blitz task which ran, keyed by task label.
+    t0 : `datetime.datetime`
+        The time to measure the stages from.
+
+    Returns
+    -------
+    segments : `list` [`TimingSegment`]
+        The stages of all the tasks, sorted by start time.
+    """
+    segments: list[TimingSegment] = []
+    for taskName, logs in blitzLogs.items():
+        markers = BLITZ_STAGE_MARKERS.get(taskName, (("", taskName.removesuffix("Task")),))
+        segments.extend(splitLogIntoStages(logs, markers, t0))
+    return sorted(segments, key=lambda segment: segment.start)
+
+
 class PerformanceBrowser:
     """
     Class for browsing performance data.
@@ -1003,11 +1189,15 @@ class PerformanceBrowser:
         legendExtraLines = [f"{k}: {v:.2f}s" for k, v in metrics.legendItems.items()]
 
         aosTasks = set()
+        blitzTasks = set()
         pipelines = self.pipelines
         aosPipelines = [p for p in pipelines.keys() if "aos" in p.lower()]
         for who in aosPipelines:
             step1aTasks = set(pipelines[who].getTasks(["step1a"]).keys())
-            aosTasks |= step1aTasks
+            if pipelines[who].isBlitz:
+                blitzTasks |= step1aTasks
+            else:
+                aosTasks |= step1aTasks
 
         taskMap = {
             taskName: AOS_TASK_COLORS[i % len(AOS_TASK_COLORS)] for i, taskName in enumerate(sorted(aosTasks))
@@ -1023,6 +1213,7 @@ class PerformanceBrowser:
             oodsIngestTimes=metrics.oodsIngestTimes,
             butlerIngestTimes=metrics.butlerIngestTimes,
             s3UploadTimes=metrics.s3UploadTimes,
+            blitzTasks=blitzTasks,
         )
         return fig
 
@@ -1673,6 +1864,113 @@ def createLegendBoxes(
         axTop.add_artist(tasksLegend)
 
 
+def labelTimingBar(
+    ax: Axes, segments: list[TimingSegment], y: float, halfHeight: float, *, failed: bool = False
+) -> None:
+    """
+    Label a segmented bar's stages, and the times it starts and ends.
+
+    Each stage is labelled inside its segment if the label fits, and above
+    the bar otherwise, on the lowest row where it overlaps no other label.
+    The axes limits are extended to fit the labels. Labels are placed by
+    measuring them, so this must be called once the figure's layout is final.
+
+    Parameters
+    ----------
+    ax : `matplotlib.axes.Axes`
+        The axes holding the bar.
+    segments : `list` [`TimingSegment`]
+        The bar's segments, in time order.
+    y : `float`
+        The y position of the bar's centre.
+    halfHeight : `float`
+        Half the height of the bar.
+    failed : `bool`, optional
+        Whether the run failed, which is noted after its end time.
+    """
+    fig = ax.figure
+    renderer = fig.canvas.get_renderer()  # type: ignore[attr-defined]
+    pxPerPoint = fig.dpi / 72
+    padPoints = 3.0
+    padPx = padPoints * pxPerPoint
+    fontSize = "small"
+    backing = dict(boxstyle="square,pad=0.1", facecolor="white", edgecolor="none", alpha=0.8)
+
+    start, end = segments[0].start, segments[-1].end
+    ax.annotate(
+        f"{start:.1f}s",
+        xy=(start, y),
+        xytext=(-padPoints, 0),
+        textcoords="offset points",
+        ha="right",
+        va="center",
+        fontsize=fontSize,
+        bbox=backing,
+    )
+    endText = ax.annotate(
+        f"{end:.1f}s" + (" (failed)" if failed else ""),
+        xy=(end, y),
+        xytext=(padPoints, 0),
+        textcoords="offset points",
+        ha="left",
+        va="center",
+        fontsize=fontSize,
+        bbox=backing,
+    )
+
+    axBox = ax.get_window_extent(renderer)
+    xMin, xMax = ax.get_xlim()
+    endRoomPx = endText.get_window_extent(renderer).width + 2 * padPx
+    if (end - xMin) / (xMax - xMin) * axBox.width + endRoomPx > axBox.width:
+        ax.set_xlim(xMin, xMin + (end - xMin) * axBox.width / (axBox.width - endRoomPx))
+
+    outside: list[tuple[TimingSegment, float, float]] = []
+    textHeightPx = 0.0
+    for segment in segments:
+        label = ax.text(
+            (segment.start + segment.end) / 2, y, segment.label, ha="center", va="center", fontsize=fontSize
+        )
+        labelBox = label.get_window_extent(renderer)
+        textHeightPx = max(textHeightPx, labelBox.height)
+        (segmentLeftPx, _), (segmentRightPx, _) = ax.transData.transform(
+            [(segment.start, y), (segment.end, y)]
+        )
+        if labelBox.width + 2 * padPx <= segmentRightPx - segmentLeftPx:
+            continue
+        label.remove()
+        outside.append((segment, (segmentLeftPx + segmentRightPx) / 2, labelBox.width))
+
+    rowRights: list[float] = []
+    rows: list[int] = []
+    for _, centrePx, widthPx in outside:
+        row = next(
+            (i for i, right in enumerate(rowRights) if right + padPx < centrePx - widthPx / 2), len(rowRights)
+        )
+        if row == len(rowRights):
+            rowRights.append(0.0)
+        rowRights[row] = centrePx + widthPx / 2
+        rows.append(row)
+
+    rowStepPoints = textHeightPx / pxPerPoint + padPoints
+    barTop = y + halfHeight
+    yMin, yMax = ax.get_ylim()
+    headroomFraction = ((len(rowRights) * rowStepPoints + 2 * padPoints) * pxPerPoint) / axBox.height
+    ax.set_ylim(yMin, max(yMax, (barTop - headroomFraction * yMin) / (1 - headroomFraction)))
+
+    for (segment, _, _), row in zip(outside, rows):
+        ax.annotate(
+            segment.label,
+            xy=((segment.start + segment.end) / 2, barTop),
+            xytext=(0, padPoints + row * rowStepPoints),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=fontSize,
+            arrowprops=dict(arrowstyle="-", linewidth=0.6, color="0.3", shrinkA=0, shrinkB=0),
+            bbox=backing,
+        )
+
+
 def plotAosTaskTimings(
     detectorList: list[int] | tuple[int, ...],
     taskMap: dict[str, str],
@@ -1688,9 +1986,18 @@ def plotAosTaskTimings(
     oodsIngestTimes: dict[int, float] | None = None,
     butlerIngestTimes: dict[int, float] | None = None,
     s3UploadTimes: dict[int, float] | None = None,
+    blitzTasks: Iterable[str] = (),
 ) -> Figure:
     """
     Render the AOS task timing plot with an event staircase panel.
+
+    Any blitz tasks which ran are drawn as a single bar above the detectors,
+    as they process all of them together, split into their labelled stages.
+
+    Times are measured from the origin `getTimeOrigin` gives. If that is not
+    shutter close, the exposure's readout and ingest happened on a different
+    timeline to its processing, so its ``timings`` events and the ingest
+    markers are left out.
 
     Parameters
     ----------
@@ -1714,6 +2021,9 @@ def plotAosTaskTimings(
         The height ratios for the subplots. Default is (1, 2.5).
     legendExtraLines : `list` of `str`, optional
         Extra lines to add to the legend.
+    blitzTasks : `Iterable` [`str`], optional
+        The labels of the blitz tasks, which are visit-level so have no
+        per-detector timings.
 
     Returns
     -------
@@ -1728,11 +2038,12 @@ def plotAosTaskTimings(
         gridspec_kw={"height_ratios": list(heightRatios), "hspace": 0.0},
     )
 
-    t0 = expRecord.timespan.end.utc.to_datetime().astimezone(timezone.utc)
-    if runningCI():  # to make the plots legible in CI
-        # pretend that the shutter closed 10s before the earliest task start
-        t0 = min(tr.startTimeOverall for tr in results.values() if tr.startTimeOverall is not None)
-        t0 = t0 - timedelta(seconds=10)  # to make the plots legible in CI
+    origin = getTimeOrigin(expRecord, results.values())
+    isLive = origin.processingDelay is None
+    t0 = origin.time
+    events = dict(timings) if isLive else {}
+    if not isLive:
+        oodsIngestTimes = butlerIngestTimes = s3UploadTimes = None
 
     detMap = {det: i for i, det in enumerate(detectorList)}
     bottoms: list[float] = [i - barHalf for i in range(len(detectorList))]
@@ -1768,8 +2079,27 @@ def plotAosTaskTimings(
                 continue
             axBottom.fill_between([start, end], bottoms[idx], tops[idx], color=color)
 
+    blitzLogs = {
+        task: results[task].logs[None]
+        for task in blitzTasks
+        if task in results and None in results[task].logs
+    }
+    blitzFailed = any(None in results[task].failures for task in blitzLogs)
+    blitzSegments = getBlitzSegments(blitzLogs, t0)
+    blitzHalf = 0.4
+    blitzY = len(detectorList) + blitzHalf
+    for i, segment in enumerate(blitzSegments):
+        axBottom.fill_between(
+            [segment.start, segment.end],
+            blitzY - blitzHalf,
+            blitzY + blitzHalf,
+            facecolor=BLITZ_STAGE_COLORS[i % len(BLITZ_STAGE_COLORS)],
+            edgecolor="white",
+            linewidth=0.8,
+        )
+
     if taskMins.get("isr", None) is not None:
-        timings["ISR Start"] = taskMins["isr"]
+        events["ISR Start"] = taskMins["isr"]
 
     # legends anchored to bottom-right of the TOP axis
     createLegendBoxes(
@@ -1810,26 +2140,36 @@ def plotAosTaskTimings(
                 zorder=10_000,
             )
 
-    axBottom.set_xlim(0, None)
-    axBottom.set_yticks(list(detMap.values()))
-    axBottom.set_yticklabels(list(detMap.keys()))
-    axBottom.set_xlabel("Time since end integration (s)")
+    if isLive:
+        axBottom.set_xlim(0, None)
+    yTicks: list[float] = list(detMap.values())
+    yTickLabels = [str(det) for det in detMap]
+    if blitzSegments:
+        yTicks.append(blitzY)
+        yTickLabels.append("blitz")
+    axBottom.set_yticks(yTicks)
+    axBottom.set_yticklabels(yTickLabels)
+    axBottom.set_xlabel(f"Time since {'end integration' if isLive else 'processing started'} (s)")
     axBottom.set_ylabel("Detector number #")
 
     # move title to very bottom, centered under the x-axis of the bottom plot
     dayObsStr = dayObsIntToString(expRecord.day_obs)
     bottomTitle = f"AOS pipeline timings for {dayObsStr} - seq {expRecord.seq_num}"
+    if origin.processingDelay is not None:
+        bottomTitle += f", processed {formatDelay(origin.processingDelay)} after shutter close"
 
     # Clear any axes titles and draw a figure-level bottom title
     axBottom.set_title("")
     axTop.set_title("")
     fig.text(0.5, 0.02, bottomTitle, ha="center", va="bottom")
 
-    addEventStaircase(axTop, axBottom, timings)
+    addEventStaircase(axTop, axBottom, events)
 
     # Layout: no extra bottom legend space needed; keep room for bottom title
     fig.tight_layout(rect=(0, 0.05, 1, 0.95))
     fig.subplots_adjust(bottom=0.14)
+    if blitzSegments:
+        labelTimingBar(axBottom, blitzSegments, blitzY, blitzHalf, failed=blitzFailed)
     return fig
 
 

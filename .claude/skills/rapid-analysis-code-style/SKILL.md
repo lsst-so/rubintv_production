@@ -104,9 +104,10 @@ visible in the source") for the rules and worked examples.
 
 - **flake8** — linter; runs automatically via pre-commit.
 - **black** and **isort** — formatters; run automatically via pre-commit.
-- **mypy** — type checker; **not** run by pre-commit or CI, so you must run
-  it by hand on any Python change before declaring a task done. See the
-  `rapid-analysis-testing` skill for the command and the validation loop.
+- **mypy** — type checker; **not** run by pre-commit, and by CI only once the
+  image is built and pushed, so you must run it by hand on any Python change
+  before declaring a task done. See the `rapid-analysis-testing` skill for the
+  command and the validation loop.
 - Build: LSST SCons + pyproject.toml.
 
 Pre-commit catches most style slips on commit, but apply these conventions
