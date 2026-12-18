@@ -117,6 +117,7 @@ _CREATED_DIR_KEYS = (
     "lsstCamMetadataShardPath",
     "tmaMetadataPath",
     "tmaMetadataShardPath",
+    "summitSyncStagingPath",
 )
 
 
@@ -146,6 +147,7 @@ def _buildFixtureConfig(rootDir: str) -> dict:
     config["bucketName"] = "fixture-bucket"
     config["binning"] = 8
     config["consDBURL"] = "http://fixture-consdb"
+    config["summitSyncIsolationPrefix"] = "fixture/isolation"
 
     # AOS pipeline files — accessor just returns the string, no checks.
     config["aosDataDir"] = os.path.join(rootDir, "aos_data")
@@ -202,6 +204,7 @@ class LocationConfigTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(self.locationConfig.bucketName, "fixture-bucket")
         self.assertEqual(self.locationConfig.binning, 8)
         self.assertEqual(self.locationConfig.consDBURL, "http://fixture-consdb")
+        self.assertEqual(self.locationConfig.summitSyncIsolationPrefix, "fixture/isolation")
         self.assertEqual(self.locationConfig.dimensionUniverseFile, self.config["dimensionUniverseFile"])
 
     def test_createdDirAccessorsCreateMissingDirs(self) -> None:
