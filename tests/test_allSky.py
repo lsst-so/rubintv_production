@@ -26,7 +26,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock
 
-from lsst.rubintv.production.allSky import DayAnimator
+from lsst.rubintv.production.allSky import DayAnimator, _getRescaleArgs
 from lsst.rubintv.production.uploaders import MultiUploader, Uploader
 
 TEST_DATA_DIR = os.path.join(os.path.dirname(__file__), "data", "all_sky")
@@ -95,6 +95,34 @@ class AllSkyPipelineTestCase(unittest.TestCase):
             self.assertEqual(callKwargs["dayObs"], dayObsInt)
             self.assertIsNone(callKwargs["seqNum"], "isFinal=True should pass seqNum=None")
             self.assertEqual(callKwargs["filename"], movieFile)
+
+
+class AllSkyRescaleTestCase(unittest.TestCase):
+    """Pin the rescale that puts other cameras on the 5D Mark IV's geometry.
+
+    The crop, caption and compass positions in ``_convertAndAnnotate`` are
+    fixed pixel offsets for the 5D Mark IV's 4464x2976 medium JPEG. Without
+    the rescale, the R6 Mark III's 6960x4640 frames are cropped off-centre
+    and at the wrong scale.
+    """
+
+    def testReferenceSizeIsUntouched(self) -> None:
+        self.assertEqual(_getRescaleArgs(4464, 2976), [])
+        # the extra zoom is only for other cameras, never the reference one
+        self.assertEqual(_getRescaleArgs(4464, 2976, extraZoom=1.18), [])
+
+    def testR6MarkIIIIsScaledToReference(self) -> None:
+        args = _getRescaleArgs(6960, 4640, extraZoom=1.0)
+        self.assertEqual(args[0], "-resize 4464x2976!")
+        self.assertIn("-extent 4464x2976", args)
+        # gravity must be reset, or the later crop and annotation offsets move
+        self.assertIn("+gravity", args)
+        self.assertLess(args.index("-extent 4464x2976"), args.index("+gravity"))
+
+    def testExtraZoomEnlargesBeforeCentreCrop(self) -> None:
+        args = _getRescaleArgs(6960, 4640, extraZoom=1.18)
+        self.assertEqual(args[0], "-resize 5268x3512!")
+        self.assertIn("-extent 4464x2976", args)
 
 
 if __name__ == "__main__":
